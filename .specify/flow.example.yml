@@ -1,4 +1,5 @@
 # Copy to flow.local.yml. Values below are placeholders, not usable endpoints.
+# Optional provider override for the existing CLI runner; model choice is a user decision.
 provider: null
 repositories:
   app: /absolute/path/to/your-project

@@ -10,7 +10,7 @@ import notify
 ROOT = Path(__file__).resolve().parents[1]
 STATUSES = {'待开发', '开发中', '测试中', '已完成', '异常', '等待用户', '等待接口'}
 FIELDS = ('仓库', '范围', '依赖', '类型', '独立检查', '验证命令', '状态', '下一步', '阻塞', '证据')
-VOLATILE = {'状态', '下一步', '阻塞', '证据', '最近执行', '待确认标识'}
+VOLATILE = {'状态', '下一步', '阻塞', '证据', '最近执行', '待确认标识', '模型选择'}
 class FlowError(Exception): pass
 
 def require(ok, message):
@@ -51,7 +51,11 @@ def tasks(f):
     out={}
     for i,m in enumerate(heads):
         end=heads[i+1].start() if i+1<len(heads) else len(text)
-        block=text[m.end():end]; fields={k:v for k,v in re.findall(r'^  - ([^：\n]+)：([^\n]*)$', block, re.M)}
+        block = text[m.end():end]
+        fields = {}
+        for key, value in re.findall(r'^  - ([^：\n]+)：([^\n]*)$', block, re.M):
+            require(key not in fields, f'{m[2]} 字段重复：{key}')
+            fields[key] = value
         missing=set(FIELDS)-fields.keys();require(not missing, m[2]+' 缺字段 '+','.join(sorted(missing)))
         for key in ('范围','依赖','类型','验证命令','证据'):
             try: fields[key]=json.loads(fields[key])
@@ -74,7 +78,7 @@ def update_task(f, task_id, **changes):
     all_tasks=tasks(f);t=all_tasks[task_id];text=(f/'tasks.md').read_text();block=text[t['start']:t['end']]
     for key,value in changes.items():
         require(key in VOLATILE,'不能通过进度更新改任务定义')
-        rendered=json.dumps(value,ensure_ascii=False) if isinstance(value,list) else str(value).replace('\n',' ')
+        rendered=json.dumps(value,ensure_ascii=False) if isinstance(value,(list,dict)) else str(value).replace('\n',' ')
         pattern=r'(^  - '+re.escape(key)+'：)[^\n]*$'
         if re.search(pattern,block,re.M):block=re.sub(pattern,lambda m:m[1]+rendered,block,flags=re.M)
         else:block=block.rstrip()+'\n  - '+key+'：'+rendered+'\n\n'
@@ -107,17 +111,35 @@ def configured_repos():
     d=yaml.safe_load((ROOT/'.specify/flow.local.yml').read_text())
     require(isinstance(d,dict) and isinstance(d.get('repositories'),dict),'缺少仓库配置')
     return {k:Path(v).resolve() for k,v in d['repositories'].items()}
+
+def validate_spec(spec, repos):
+    sources = spec.get('sources')
+    require(isinstance(sources, list) and sources and all(isinstance(source, str) and source.strip() for source in sources),
+            '至少需要当前需求文档来源')
+    repositories = spec.get('repositories')
+    require(isinstance(repositories, list) and repositories and all(isinstance(alias, str) and alias in repos for alias in repositories),
+            '需求仓库缺失或不在团队清单')
+    ui = spec.get('ui')
+    require(isinstance(ui, dict) and ui.get('confirmed') is True and isinstance(ui.get('needed'), bool),
+            '评审前需确认是否补 UI')
+    if ui['needed']:
+        require(all(ui.get(key) for key in ('file', 'page', 'node')), 'UI 需要 MasterGo file/page/node 定位信息')
+
 def validate(f, execution=False):
     spec,_=document(f/'spec.md');plan,_=document(f/'plan.md');ts=tasks(f);repos=configured_repos()
-    require(isinstance(spec.get('sources'),list) and spec.get('sources') and all(isinstance(x,str) and x.strip() for x in spec['sources']),'至少需要当前需求文档来源')
-    require(isinstance(spec.get('repositories'),list) and spec.get('repositories') and all(x in repos for x in spec['repositories']),'需求仓库缺失或不在团队清单')
-    ui=spec.get('ui',{}); require(ui.get('confirmed') is True and isinstance(ui.get('needed'),bool),'评审前需确认是否补 UI')
-    if ui['needed']:require(all(ui.get(k) for k in ('file','page','node')),'UI 需要 MasterGo file/page/node 定位信息')
-    api=plan.get('api',{});require(api.get('confirmed') is True and isinstance(api.get('needed'),bool),'实施前需确认 mock/真实接口情况')
+    validate_spec(spec, repos)
+    api = plan.get('api')
+    require(isinstance(api, dict) and api.get('confirmed') is True and isinstance(api.get('needed'), bool),
+            '实施前需确认 mock/真实接口情况')
     if api['needed']:
         require(isinstance(api.get('mock'),bool) and isinstance(api.get('real_ready'),bool),'缺少 mock/真实接口可用情况')
-        require(api.get('openapi'),'缺少仓库 OpenAPI 来源')
-        require(not api['real_ready'] or bool(api.get('base_url')),'真实接口可用但缺少接口地址')
+        openapi = api.get('openapi')
+        sources = [openapi] if isinstance(openapi, str) else openapi
+        require(isinstance(sources, list) and sources and all(isinstance(source, str) and source.strip() for source in sources),
+                '缺少有效的仓库 OpenAPI 来源')
+        if api['real_ready']:
+            base_url = api.get('base_url')
+            require(isinstance(base_url, str) and base_url.strip(),'真实接口可用但缺少接口地址')
         kinds={k for t in ts.values() for k in t['类型']}
         require('联调' in kinds,'涉及接口的需求需要明确联调任务')
         if api['mock']:require('mock清理' in kinds,'mock 需求需要临时 mock 清理任务')
@@ -353,6 +375,46 @@ def discover():
         except (subprocess.SubprocessError,ValueError,KeyError,FlowError) as e:last=e
     raise FlowError('当前模型目录读取失败，停止派发；'+type(last).__name__)
 
+def model_selections(task):
+    try: selections = json.loads(task.get('模型选择', '{}'))
+    except (TypeError, ValueError): raise FlowError('任务模型选择记录格式无效')
+    require(isinstance(selections, dict), '任务模型选择记录必须是对象')
+    return selections
+
+def select_model(args):
+    """Record a real user's model answer in the native task, for any execution entry."""
+    require(args.phase in ('implement', 'review'), '模型选择仅用于实现或独立检查阶段')
+    for value in (args.channel, args.model, args.quote, args.source):
+        require(isinstance(value, str) and value.strip(), '需保存执行入口、模型、用户原话与来源')
+    require(args.effort is None or isinstance(args.effort, str) and args.effort.strip(), '推理档位不能为空')
+    f = feature(args.feature)
+    with locked():
+        _, _, ts, _, _, pv = validate(f, True)
+        task = ts.get(args.task)
+        require(task and not task['checked'], '任务不存在或已完成')
+        require(not any(d.get('outcome') == 'pending' for d in records(f)), '存在未结束批次，先核对执行与恢复，不能更改模型选择')
+        selections = model_selections(task)
+        selection = {'channel': args.channel.strip(), 'model': args.model.strip(),
+                     'effort': args.effort, 'quote': args.quote.strip(), 'source': args.source.strip(),
+                     'plan_version': pv, 'selected_at': now()}
+        selections[args.phase] = selection
+        changes = {'模型选择': selections}
+        pending_key, model_key = task.get('待确认标识', ''), 'model-' + args.phase
+        if task['状态'] == '等待用户' and (pending_key == model_key or pending_key.startswith(model_key + '.')):
+            changes.update(状态='待开发' if args.phase == 'implement' else '测试中',
+                           下一步='按已保存的人工模型选择执行 ' + args.phase, 阻塞='无')
+        update_task(f, args.task, **changes)
+    return {'task': args.task, 'phase': args.phase, 'model_selection': selection}
+
+def confirmed_model(task, phase, pv, channel):
+    selection = model_selections(task).get(phase)
+    require(isinstance(selection, dict), '缺少人工模型选择；先 request-decision 提问，收到用户答复后 select-model')
+    require(selection.get('plan_version') == pv, '原模型选择的任务/计划版本已变化，需重新询问用户')
+    require(selection.get('channel') == channel, '执行入口与用户模型选择不一致，需重新询问用户')
+    require(all(isinstance(selection.get(k), str) and selection[k].strip() for k in ('model', 'quote', 'source')), '人工模型选择缺少模型、原话或来源')
+    require(selection.get('effort') is None or isinstance(selection['effort'], str) and selection['effort'].strip(), '人工模型选择推理档位无效')
+    return selection
+
 def history_check(f,t,problem,phase,repair,upgrade,replan):
     history=records(f)
     for other in (ROOT/'specs').iterdir():
@@ -365,7 +427,7 @@ def history_check(f,t,problem,phase,repair,upgrade,replan):
             raise FlowError('存在未正常结束的批次 '+d['attempt_id']+'；先执行 settle 核对，再接续')
     same=[d for d in history if d['problem_id']==problem]
     task_history=[d for d in history if d['task_id']==t['id']]
-    require(sum(bool(d.get('upgrade')) for d in task_history)+(1 if upgrade else 0)<=1,'该任务自动模型升级已达到一次')
+    require(sum(bool(d.get('upgrade')) for d in task_history)+(1 if upgrade else 0)<=1,'该任务模型升级已达到一次')
     require(sum(bool(d.get('replan')) for d in task_history)+(1 if replan else 0)<=1,'该任务执行中重规划已达到一次')
     require(sum(bool(d.get('repair')) for d in same)+(1 if repair else 0)<=3,'同一问题已达到三轮修复上限')
     # No progress is a semantic assessment by the parent; unknown does not silently count as progress.
@@ -398,9 +460,10 @@ def review_ok(verdict):
 
 def phase_prompt(f,t,phase,problem):
     skill='speckit-implement' if phase=='implement' else 'speckit-analyze'
+    model_policy='模型由使用方指定；需要指定或更换模型、推理档位或执行入口时先报告并等待使用方决定，不自行选择或替换。'
     if phase=='review':
-        return f'''独立代码检查，只读代码。读取 {f}/spec.md、plan.md、tasks.md 和本目录 AGENTS.md。只检查 {t['id']}：{t['title']}，相关范围 {json.dumps(t['范围'],ensure_ascii=False)}。检查需求符合性、缺陷、回归及测试覆盖。不得修改任何文件。最后只输出 JSON 对象，字段 approved(boolean)、findings(array)、summary(string)。findings 每项必须是对象，含 severity(critical/high/medium/low/info)、blocking(boolean)、message(string)，无问题则为空数组。阻塞问题存在时 approved=false。'''
-    return f'''按原生技能执行当前明确限定的子任务。完整读取 {ROOT}/.agents/skills/{skill}/SKILL.md，读取当前代码目录的 AGENTS.md、命中的仓库规则，以及 {f}/spec.md、plan.md、tasks.md。只实施 {t['id']}：{t['title']}；相关范围 {json.dumps(t['范围'],ensure_ascii=False)}，问题 {problem}。其它任务只是依赖上下文，不得提前实施或勾选。不得修改需求中心文件；任务状态由主流程写回。需要原生路径检查时从 {ROOT} 执行 .specify/scripts/bash/check-prerequisites.sh --paths-only --json，避免写当前功能指针。不得以模板为由新增无关配置，不提交或推送。业务或验收含糊时停止并报告，工具同错首次后最多额外两次。实际验证命令：{json.dumps(t['验证命令'],ensure_ascii=False)}。本次 CLI 成功不自动代表任务完成。最后只报告变更、实际验证、未解决问题及下一步，不写模型中间推理。'''
+        return model_policy+f'''独立代码检查，只读代码。读取 {f}/spec.md、plan.md、tasks.md 和本目录 AGENTS.md。只检查 {t['id']}：{t['title']}，相关范围 {json.dumps(t['范围'],ensure_ascii=False)}。检查需求符合性、缺陷、回归及测试覆盖。不得修改任何文件。最后只输出 JSON 对象，字段 approved(boolean)、findings(array)、summary(string)。findings 每项必须是对象，含 severity(critical/high/medium/low/info)、blocking(boolean)、message(string)，无问题则为空数组。阻塞问题存在时 approved=false。'''
+    return model_policy+f'''按原生技能执行当前明确限定的子任务。完整读取 {ROOT}/.agents/skills/{skill}/SKILL.md，读取当前代码目录的 AGENTS.md、命中的仓库规则，以及 {f}/spec.md、plan.md、tasks.md。只实施 {t['id']}：{t['title']}；相关范围 {json.dumps(t['范围'],ensure_ascii=False)}，问题 {problem}。其它任务只是依赖上下文，不得提前实施或勾选。不得修改需求中心文件；任务状态由主流程写回。需要原生路径检查时从 {ROOT} 执行 .specify/scripts/bash/check-prerequisites.sh --paths-only --json，避免写当前功能指针。不得以模板为由新增无关配置，不提交或推送。业务或验收含糊时停止并报告，工具同错首次后最多额外两次。实际验证命令：{json.dumps(t['验证命令'],ensure_ascii=False)}。本次 CLI 成功不自动代表任务完成。最后只报告变更、实际验证、未解决问题及下一步，不写模型中间推理。'''
 
 def execute(args):
     f=feature(args.feature)
@@ -427,11 +490,15 @@ def execute(args):
             require(old.get('plan_version')==pv,'原生输入计划已变化，应核对后新建接续 run')
             require(old.get('code_dir')==str(repo),'原生 run 绑定了其他代码目录，不能挪用测试证据')
             state=read(inputs_file.parent/'state.json');require(state['status'] in ('paused','failed'),'仅 paused/failed 可原生 resume；running 使用 settle 后新建接续')
-        model=None;effort=None;catalog=None
+        model=None;effort=None;catalog=None;selection=None
         if args.phase!='test':
             check_started, check_clock, check_stage = now(), time.monotonic(), 'selection'
             try:
-                require(args.model and args.why,'模型执行需要当前候选及选择依据')
+                selection=confirmed_model(t,args.phase,pv,'codex-cli')
+                require(args.model is None or args.model==selection['model'], '请求模型与用户选择不一致，不能自动换模型')
+                require(args.effort is None or args.effort==selection.get('effort'), '请求推理档位与用户选择不一致，需重新询问用户')
+                args.model=selection['model'];args.effort=selection.get('effort')
+                args.why=args.why or '用户指定：'+selection['quote']
                 check_stage = 'catalog'
                 items,catalog=discover()
                 require(isinstance(items, list) and all(isinstance(item, dict) for item in items), '模型目录候选格式无效')
@@ -461,6 +528,7 @@ def execute(args):
         attempt=uuid.uuid4().hex[:12];e=f/'evidence'/attempt;e.mkdir(parents=True)
         before=context_version(f,repo,t);git_before=git_snapshot(repo)
         record={'attempt_id':attempt,'task_id':t['id'],'problem_id':problem,'phase':args.phase,'started_at':now(),'outcome':'pending','progress':None,'repair':args.repair,'upgrade':args.upgrade,'replan':args.replan,'previous_attempt':(prev or {}).get('attempt_id'),'resume_run':args.resume,'repo':str(repo),'scope':t['范围'],'context_version':before,'feature_context':feature_context(f),'spec_version':sv,'plan_version':pv,'execution_channel':'codex-cli','actual_model':'unknown','model':model,'reasoning_effort':effort,'model_reason':args.why,'catalog':catalog,'command':args.command if args.phase=='test' else None,'git_before':git_before,'pgid':None}
+        if selection:record['model_selection']=selection
         put(e/'result.json',record)
         update_task(f,t['id'],状态='测试中' if args.phase in ('test','review') else '开发中',下一步=args.phase+' 执行中',阻塞='无',最近执行=attempt)
         native_inputs={'feature':str(f.relative_to(ROOT)),'task_id':t['id'],'problem_id':problem,'phase':args.phase,'attempt_id':attempt,'plan_version':pv,'spec_version':sv,'code_dir':str(repo),'selected_model':model or '', 'model_reason':args.why or '', 'test_command':args.command or '', 'prompt':phase_prompt(f,t,args.phase,problem), 'previous_run_id':(prev or {}).get('run_id','') or ''}
@@ -544,11 +612,8 @@ def approval(args):
     f=feature(args.feature)
     with locked():
         if args.node=='review':
-            meta,_=document(f/'spec.md');repos=configured_repos()
-            require(isinstance(meta.get('sources'),list) and meta['sources'],'缺少当前需求文档来源')
-            require(isinstance(meta.get('repositories'),list) and meta['repositories'] and all(x in repos for x in meta['repositories']),'缺少目标仓库')
-            ui=meta.get('ui',{});require(ui.get('confirmed') is True and isinstance(ui.get('needed'),bool),'需先确认是否补 UI')
-            if ui['needed']:require(all(ui.get(k) for k in ('file','page','node')),'缺少 UI 容器定位')
+            meta,_=document(f/'spec.md')
+            validate_spec(meta, configured_repos())
             sv=spec_version(f);pv=None
         else:
             validate(f,False);sv,pv=versions(f)
@@ -660,6 +725,8 @@ def request_decision(args):
             require(len(summary.splitlines()) == len(next_step.splitlines()) == 1, '任务的摘要和下一步必须各为一行')
             task = tasks(f).get(target)
             require(task and not task['checked'], '任务不存在或已完成')
+            require(task['状态'] != '等待用户' or task.get('待确认标识') == key,
+                    '任务已有未回答的问题；先处理原待确认事项，不能覆盖为另一问题')
             version = versions(f)[1]
             if (task['状态'], task.get('待确认标识'), task['阻塞'], task['下一步']) != ('等待用户', key, summary, next_step):
                 update_task(f, target, 状态='等待用户', 待确认标识=key, 阻塞=summary, 下一步=next_step)
@@ -685,6 +752,10 @@ def main():
     a.add_argument('--since', help='包含此带时区 ISO 时间之后的观测')
     a.add_argument('--until', help='不包含此带时区 ISO 时间及之后的观测')
     a=sub.add_parser('approve');a.add_argument('feature');a.add_argument('node',choices=['review','plan']);a.add_argument('--quote',required=True);a.add_argument('--source',required=True)
+    a=sub.add_parser('select-model', help='记录使用方对任务阶段的模型选择，不代用户作决定')
+    a.add_argument('feature');a.add_argument('task');a.add_argument('--phase',choices=['implement','review'],required=True)
+    a.add_argument('--channel',required=True);a.add_argument('--model',required=True);a.add_argument('--effort')
+    a.add_argument('--quote',required=True);a.add_argument('--source',required=True)
     a=sub.add_parser('run');a.add_argument('feature');a.add_argument('task');a.add_argument('--phase',choices=['implement','test','review'],required=True);a.add_argument('--problem');a.add_argument('--model');a.add_argument('--effort');a.add_argument('--why');a.add_argument('--command');a.add_argument('--timeout',type=int,default=300);a.add_argument('--resume');a.add_argument('--previous');
     for name in ('repair','upgrade','replan'):a.add_argument('--'+name,action='store_true')
     a=sub.add_parser('complete');a.add_argument('feature');a.add_argument('--task');a.add_argument('--thread',default='')
@@ -705,6 +776,7 @@ def main():
     elif args.action=='check':
         f=feature(args.feature);s,pl,ts,r,sv,pv=validate(f,args.execution);result={'feature':args.feature,'tasks':{k:{x:v[x] for x in ('title','状态','下一步','阻塞')} for k,v in ts.items()},'spec_version':sv,'plan_version':pv}
     elif args.action=='approve':result=approval(args)
+    elif args.action=='select-model':result=select_model(args)
     elif args.action=='run':result=execute(args)
     elif args.action=='complete':
         result=completed(args)

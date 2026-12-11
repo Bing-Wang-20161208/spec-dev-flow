@@ -60,7 +60,7 @@ specs/[feature]/
 
 ## Execution Plan
 
-[Summarize task order, dependencies, model-selection rationale, mock/API strategy, and test scope. Detailed tasks and live status remain in `tasks.md`.]
+[Summarize task order, dependencies, manual model-choice questions, mock/API strategy, and test scope. Ask the user to specify the execution entry, model, and optional reasoning level before model execution; record the actual reply with `flow.py select-model`. Do not prefill an answer or choose a model for the user. Detailed tasks, model answers and live status remain in `tasks.md`.]
 
 ## Complexity Tracking
 

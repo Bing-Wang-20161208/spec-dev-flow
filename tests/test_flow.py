@@ -125,9 +125,14 @@ class FlowFixture(unittest.TestCase):
     def run_fake_test(self, *, stdout=None, output=None, returncode=0,
                       native_status='completed', resume=None, phase='test',
                       stderr='', discovery_error=None, selected_model='fixture-current-model',
-                      effort=None, communicate_error=None, catalog_items=None, last_message=None):
+                      effort=None, communicate_error=None, catalog_items=None, last_message=None,
+                      record_selection=True):
         """Use the real execute bookkeeping with a deterministic native boundary."""
         self.approve_all()
+        if phase != 'test' and record_selection:
+            flow.select_model(SimpleNamespace(feature=self.feature_arg, task='T001', phase=phase,
+                channel='codex-cli', model=selected_model, effort=effort,
+                quote='使用夹具指定模型', source='fixture://user-model-answer'))
         run_dir = self.root / '.specify/workflows/runs/fake-native-run'
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / 'state.json').write_text(json.dumps({
@@ -159,6 +164,102 @@ class FlowFixture(unittest.TestCase):
              patch.object(flow, 'codex', return_value='/fixture-only/bin/codex'), \
              patch.object(flow, 'discover', side_effect=discovery_error, return_value=(candidates,{'provider':'fixture'})):
             return flow.execute(args)
+
+
+class ManualModelSelectionTests(FlowFixture):
+    def select(self, **overrides):
+        values = dict(feature=self.feature_arg, task='T001', phase='implement', channel='codex-cli',
+                      model='fixture-current-model', effort=None, quote='使用夹具模型', source='fixture://user')
+        values.update(overrides)
+        return flow.select_model(SimpleNamespace(**values))
+
+    def test_answer_is_native_task_data_without_invalidating_approvals(self):
+        self.approve_all()
+        before = flow.versions(self.f)
+        self.select(channel='fixture-other-tool')
+        self.assertEqual(flow.versions(self.f), before)
+        task = flow.tasks(self.f)['T001']
+        record = flow.confirmed_model(task, 'implement', before[1], 'fixture-other-tool')
+        self.assertEqual(record['source'], 'fixture://user')
+        self.assertEqual(record, flow.confirmed_model(task, 'implement', before[1], 'fixture-other-tool'))
+        with self.assertRaises(flow.FlowError):
+            flow.confirmed_model(task, 'review', before[1], 'fixture-other-tool')
+
+    def test_answer_clears_only_the_matching_model_question(self):
+        self.approve_all()
+        for key, expected in (('model-review', '等待用户'), ('other-question', '等待用户'),
+                              ('model-implement-other', '等待用户'), ('model-implement', '待开发'),
+                              ('model-implement.P-unavailable', '待开发')):
+            flow.update_task(self.f, 'T001', 状态='等待用户', 待确认标识=key, 阻塞='等待回答')
+            self.select()
+            self.assertEqual(flow.tasks(self.f)['T001']['状态'], expected)
+
+    def test_model_question_cannot_replace_an_unanswered_question(self):
+        self.approve_all()
+        def ask(key):
+            return flow.request_decision(SimpleNamespace(feature=self.feature_arg, target='T001',
+                key=key, summary='夹具问题', next='等待使用方答复', thread=''))
+        with patch.object(flow.notify, 'deliver', return_value={'status':'fixture'}):
+            for first, second in (('acceptance-rule', 'model-implement.P-new'),
+                                  ('model-implement.P-new', 'model-review.P-new')):
+                flow.update_task(self.f, 'T001', 状态='待开发')
+                ask(first)
+                before = (self.f/'tasks.md').read_bytes()
+                with self.assertRaises(flow.FlowError): ask(second)
+                self.assertEqual((self.f/'tasks.md').read_bytes(), before)
+                ask(first)  # Repeating the same unresolved question remains valid.
+                self.select(phase='review' if second.startswith('model-review') else 'implement')
+                task = flow.tasks(self.f)['T001']
+                self.assertEqual(task['状态'], '等待用户')
+                self.assertEqual(task['待确认标识'], first)
+                with self.assertRaises(flow.FlowError):
+                    self.run_fake_test(phase='implement', record_selection=False)
+
+    def test_changed_plan_or_entry_requires_new_answer(self):
+        self.approve_all(); self.select()
+        task = flow.tasks(self.f)['T001']; pv = flow.versions(self.f)[1]
+        for version, channel in ((pv, 'fixture-other-tool'), ('changed-version', 'codex-cli')):
+            with self.subTest(version=version, channel=channel), self.assertRaises(flow.FlowError):
+                flow.confirmed_model(task, 'implement', version, channel)
+        meta, body = flow.document(self.f/'plan.md')
+        self.write_doc('plan.md', meta, body+'新范围\n')
+        self.approve('plan')
+        with self.assertRaises(flow.FlowError):
+            self.run_fake_test(phase='implement', record_selection=False)
+
+    def test_missing_or_mismatched_answer_never_discovers_or_launches(self):
+        self.approve_all()
+        with patch.object(flow, 'discover') as discover, patch.object(flow.subprocess, 'Popen') as launch:
+            with self.assertRaises(flow.FlowError):
+                self.run_fake_test(phase='implement', record_selection=False)
+            discover.assert_not_called(); launch.assert_not_called()
+        self.select()
+        for overrides in ({'selected_model':'fixture-other-model'}, {'effort':'low'}):
+            with self.subTest(overrides=overrides), self.assertRaises(flow.FlowError):
+                self.run_fake_test(phase='implement', record_selection=False, **overrides)
+        self.assertEqual(flow.records(self.f), [])
+
+    def test_run_uses_saved_answer_when_parameters_are_omitted(self):
+        self.approve_all(); self.select()
+        result = self.run_fake_test(phase='implement', record_selection=False, selected_model=None)
+        self.assertEqual(result['model'], 'fixture-current-model')
+        self.assertEqual(result['model_selection']['quote'], '使用夹具模型')
+
+    def test_selection_requires_real_answer_fields_and_a_settled_task(self):
+        self.approve_all()
+        for overrides in ({'source':''}, {'quote':' '}, {'channel':''}, {'effort':''}):
+            with self.subTest(overrides=overrides), self.assertRaises(flow.FlowError):
+                self.select(**overrides)
+        self.evidence(outcome='pending')
+        with self.assertRaises(flow.FlowError): self.select()
+
+    def test_cli_records_answer_without_launching_a_model(self):
+        self.approve_all()
+        with patch.object(sys, 'argv', ['flow.py', 'select-model', self.feature_arg, 'T001',
+                '--phase', 'review', '--channel', 'fixture-other-tool', '--model', 'fixture-model',
+                '--quote', '指定夹具模型', '--source', 'fixture://user']), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(flow.main(), 0)
+        self.assertEqual(json.loads(output.getvalue())['phase'], 'review')
 
 
 class ModelObservationTests(FlowFixture):
@@ -260,9 +361,13 @@ class ModelObservationTests(FlowFixture):
         )
         for arguments, expected in cases:
             with self.subTest(expected=expected, arguments=arguments):
+                self.approve_all()
+                flow.select_model(SimpleNamespace(feature=self.feature_arg, task='T001', phase='implement',
+                    channel='codex-cli', model=arguments.get('selected_model', 'fixture-current-model'),
+                    effort=arguments.get('effort'), quote='使用夹具指定模型', source='fixture://user-model-answer'))
                 before = (self.f/'tasks.md').read_bytes()
                 with self.assertRaises(flow.FlowError):
-                    self.run_fake_test(phase='implement', **arguments)
+                    self.run_fake_test(phase='implement', record_selection=False, **arguments)
                 self.assertEqual(flow.records(self.f), [])
                 self.assertEqual((self.f/'tasks.md').read_bytes(), before)
         checks = list((self.f/'evidence').glob('*/model-check.json'))
@@ -339,6 +444,13 @@ class ModelDiagnosticTests(unittest.TestCase):
 
 
 class TaskFormatTests(FlowFixture):
+    def test_duplicate_task_field_is_rejected(self):
+        path = self.f / 'tasks.md'
+        text = path.read_text()
+        path.write_text(text.replace('  - 状态：待开发\n', '  - 状态：等待用户\n  - 状态：待开发\n'))
+        with self.assertRaisesRegex(flow.FlowError, 'T001 字段重复：状态'):
+            flow.tasks(self.f)
+
     def test_valid_native_tasks_keep_dependency_and_completed_state(self):
         self.write_tasks(self.task(status='已完成'),
                          self.task('T002', dependencies=['T001'], scope=['src/two.py']))
@@ -424,6 +536,48 @@ class TaskFormatTests(FlowFixture):
 
 
 class ApprovalTests(FlowFixture):
+    def test_plan_rejects_invalid_api_metadata_without_recording_approval(self):
+        self.approve('review')
+        self.write_tasks(self.task(kinds=['联调', '总体验证']))
+        api = {'confirmed': True, 'needed': True, 'mock': False, 'real_ready': True,
+               'base_url': 'https://example.invalid', 'openapi': 'fixture:openapi.yaml'}
+        path = self.f / 'plan.md'
+        for value, error in (
+            (None, '实施前需确认 mock/真实接口情况'),
+            ({**api, 'openapi': [None]}, '缺少有效的仓库 OpenAPI 来源'),
+            ({**api, 'openapi': ' '}, '缺少有效的仓库 OpenAPI 来源'),
+            ({**api, 'base_url': ' '}, '真实接口可用但缺少接口地址'),
+            ({**api, 'base_url': True}, '真实接口可用但缺少接口地址'),
+        ):
+            with self.subTest(api=value):
+                self.edit_meta('plan.md', api=value)
+                original = path.read_text()
+                with self.assertRaisesRegex(flow.FlowError, error):
+                    self.approve('plan')
+                self.assertEqual(path.read_text(), original)
+        for sources in (api['openapi'], [api['openapi']]):
+            with self.subTest(sources=sources):
+                self.edit_meta('plan.md', api={**api, 'openapi': sources})
+                self.approve('plan')
+                flow.validate(self.f, execution=True)
+
+    def test_review_rejects_invalid_spec_metadata_without_recording_approval(self):
+        path = self.f / 'spec.md'
+        original = path.read_text()
+        for field, value, error in (
+            ('sources', [' '], '至少需要当前需求文档来源'),
+            ('sources', [None], '至少需要当前需求文档来源'),
+            ('repositories', [['fixture']], '需求仓库缺失或不在团队清单'),
+            ('ui', None, '评审前需确认是否补 UI'),
+        ):
+            with self.subTest(field=field, value=value):
+                path.write_text(original)
+                self.edit_meta('spec.md', **{field: value})
+                invalid = path.read_text()
+                with self.assertRaisesRegex(flow.FlowError, error):
+                    self.approve('review')
+                self.assertEqual(path.read_text(), invalid)
+
     def test_review_can_be_confirmed_before_plan_or_tasks_exist(self):
         (self.f / 'plan.md').unlink()
         (self.f / 'tasks.md').unlink()

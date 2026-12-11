@@ -50,16 +50,20 @@ class RepositoryBoundaryTests(unittest.TestCase):
         self.write('README.md')
         self.write('docs/workflow.md')
         self.write('scripts/flow.py')
+        self.write('scripts/extension_hooks.py')
+        self.write('tests/test_extension_hooks.py')
+        self.write('.github/workflows/framework-checks.yml')
         tip = self.commit()
         self.assertEqual(guard.check_index(), [])
         self.assertEqual(guard.check_push(self.push_line(tip)), [])
 
     def test_forced_business_and_runtime_paths_cannot_be_committed(self):
         for path in ('specs/private/spec.md', '.specify/workflows/runs/private/inputs.json',
-                     '流程重构/验证记录/business.md', '.specify/flow.local.yml', 'new-business.md'):
+                     '流程重构/验证记录/business.md', '.specify/flow.local.yml', 'new-business.md',
+                     '.github/workflows/unknown.yml'):
             self.write(path)
         self.run_git('add', '-A')
-        self.assertEqual(len(guard.check_index()), 5)
+        self.assertEqual(len(guard.check_index()), 6)
 
     def test_ignored_business_stays_on_disk_and_out_of_index_until_force_add(self):
         self.write('.gitignore', '/specs/\n')
