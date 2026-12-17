@@ -640,6 +640,196 @@ class ApprovalTests(FlowFixture):
             self.approve('plan')
 
 
+class DeliveryTests(FlowFixture):
+    def setup_delivery(self, risk='标准', *, independent=False, kinds=('研发','总体验证'), **extra):
+        self.edit_meta('spec.md', delivery=1)
+        self.write_tasks(self.task(independent=independent, kinds=kinds))
+        fields = {'允许改变':'只调整提示文案', '必须保持':'保留原有跳转目标', '依据':'原入口和当前需求',
+                  '验收标准':'新文案可见', '停止条件':'跳转规则需要变化',
+                  '风险':risk, '风险依据':'仅局部展示', '风险因素':'[]', '经验标签':'["局部展示"]'}
+        fields.update(extra)
+        with (self.f/'tasks.md').open('a') as stream:
+            for k,v in fields.items():
+                stream.write(f'  - {k}：{v}\n')
+
+    def accepted(self):
+        return flow.completed(SimpleNamespace(feature=self.feature_arg,task='T001',
+            acceptance='用例1核对新文案',preserved='用例2核对跳转目标'))
+
+    def test_combined_only_light_and_real_answer(self):
+        self.setup_delivery('标准')
+        with self.assertRaises(flow.FlowError):
+            self.approve('combined')
+        self.assertNotIn('review_approval', flow.document(self.f/'spec.md')[0])
+        self.setup_delivery('轻量')
+        with self.assertRaises(flow.FlowError):
+            flow.approval(SimpleNamespace(feature=self.feature_arg,node='combined',quote=' ',source='ui'))
+        self.approve('combined')
+        flow.validate(self.f, True)
+        self.edit_meta('plan.md', api={'confirmed':True,'needed':True,'mock':False,
+                       'openapi':['example'],'real_ready':False})
+        self.setup_delivery('轻量', kinds=['联调','总体验证'])
+        with self.assertRaisesRegex(flow.FlowError, '轻量'):
+            self.approve('combined')
+
+    def test_combined_keeps_other_unanswered_decisions(self):
+        self.setup_delivery('轻量')
+        self.edit_meta('spec.md',pending_decisions={'combined':{}, 'ui':{'question':'fixture'}})
+        before = (self.f/'spec.md').read_bytes()
+        with self.assertRaisesRegex(flow.FlowError, '其他待确认'):
+            self.approve('combined')
+        self.assertEqual((self.f/'spec.md').read_bytes(),before)
+        self.assertNotIn('plan_approval',flow.document(self.f/'plan.md')[0])
+
+    def test_aggregate_cannot_mix_commands_from_different_feature_versions(self):
+        self.setup_delivery('标准')
+        path = self.f/'tasks.md'
+        path.write_text(path.read_text().replace('["python -m unittest"]','["a","b"]'))
+        self.approve_all()
+        self.evidence(command='a',feature_context='old',after_feature_context='old')
+        self.evidence(command='b')
+        self.accepted()
+        with self.assertRaisesRegex(flow.FlowError, '总体验证'):
+            self.complete(None)
+        self.evidence(command='a')
+        self.complete(None)
+
+    def test_risk_cannot_skip_review_or_omit_boundaries(self):
+        for args in ({'risk':'严格'}, {'风险因素':'["公共包"]'}, {'风险因素':'"权限"'},
+                     {'风险因素':'["未知风险"]'}, {'必须保持':'待定'}, {'依据':'<原始依据>'}):
+            with self.subTest(args=args):
+                self.setup_delivery(**args)
+                with self.assertRaises(flow.FlowError):
+                    flow.validate(self.f)
+        self.setup_delivery('严格', independent=True, 风险因素='["权限"]')
+        self.approve_all()
+        self.setup_delivery('严格', independent=True, 风险因素='["权限"]', 必须保持='保留授权范围')
+        with self.assertRaisesRegex(flow.FlowError,'计划未确认'):
+            flow.validate(self.f, True)
+
+    def test_cross_repository_requires_strict(self):
+        self.setup_delivery()
+        self.edit_meta('spec.md',repositories=['fixture','second'])
+        (self.root/'.specify/flow.local.yml').write_text(yaml.safe_dump({
+            'repositories':{'fixture':str(self.repo),'second':str(self.repo)}}))
+        with self.assertRaisesRegex(flow.FlowError,'严格'):
+            flow.validate(self.f)
+
+    def test_task_and_parent_need_every_command_and_owner_acceptance(self):
+        self.setup_delivery('轻量')
+        path = self.f/'tasks.md'
+        path.write_text(path.read_text().replace('["python -m unittest"]','["test-one","test-two"]'))
+        self.approve('combined')
+        self.evidence(command='test-one')
+        with self.assertRaisesRegex(flow.FlowError,'test-two'):
+            self.accepted()
+        self.evidence(command='test-two')
+        with self.assertRaisesRegex(flow.FlowError,'preserved'):
+            self.complete()
+        self.accepted()
+        self.complete(None)
+        self.evidence(command='test-one',outcome='failed')
+        self.evidence(command='test-two')
+        with self.assertRaisesRegex(flow.FlowError,'test-one'):
+            self.complete(None)
+
+    def test_new_review_requires_preservation_and_parent_rechecks_it(self):
+        self.setup_delivery('严格', independent=True)
+        self.run_fake_test()
+        verdict = dict(approved=True, summary='checked',findings=[])
+        result = self.run_fake_test(phase='review',last_message=json.dumps(verdict))
+        self.assertEqual(result['outcome'],'failed')
+        verdict['preservation']='checked navigation in fixture'
+        result = self.run_fake_test(phase='review',last_message=json.dumps(verdict))
+        self.assertEqual(result['outcome'],'passed')
+        self.accepted()
+        self.complete(None)
+        self.evidence(phase='review',started_at='2099-01-01T00:00:00Z',review_approved=True)
+        with self.assertRaisesRegex(flow.FlowError,'独立检查'):
+            self.complete(None)
+
+    def test_incremental_review_is_a_hint_not_a_pass(self):
+        self.setup_delivery('标准', independent=True, kinds=['研发'])
+        result = self.run_fake_test(phase='review',last_message=json.dumps({
+            'approved':True,'summary':'checked','findings':[],'preservation':'checked target'}))
+        self.assertEqual(result['review_scope']['mode'],'full')
+        (self.repo/'src/one.py').write_text('value = 9')
+        task=flow.tasks(self.f)['T001']
+        history=flow.records(self.f)
+        self.assertFalse(flow.delivery.verification(task,history,
+                         flow.context_version(self.f,self.repo,task))['review_current'])
+        _,plan,_,_,_,pv=flow.validate(self.f,True)
+        context=flow.dispatch_context(self.f,task,'review',self.repo,plan,pv,history)
+        self.assertEqual(context['review_scope']['changed_files'],['src/one.py'])
+        self.assertEqual(context['review_scope']['previous'],result['attempt_id'])
+        for changes in ({'风险':'严格'},{'类型':['总体验证']}):
+            self.assertEqual(flow.dispatch_context(self.f,{**task,**changes},'review',
+                             self.repo,plan,pv,history)['review_scope']['mode'],'full')
+        plan['api']['base_url']='changed'
+        self.assertEqual(flow.dispatch_context(self.f,task,'review',self.repo,plan,pv,
+                         history)['review_scope']['mode'],'full')
+
+    def test_batch_selection_all_or_none_and_heading(self):
+        self.write_tasks(self.task(),self.task('T002'))
+        path=self.f/'tasks.md'
+        path.write_text(path.read_text().replace('- [ ] T002','## Next\n- [ ] T002'))
+        self.approve_all()
+        args=SimpleNamespace(feature=self.feature_arg,task='T001',phase='implement',
+             model='fixture',effort=None,channel='fixture',quote='两项实现和首项检查使用同一模型',
+             source='fixture',also=['T001:review','T099:implement'])
+        before=path.read_bytes()
+        with self.assertRaises(flow.FlowError):
+            flow.select_model(args)
+        self.assertEqual(path.read_bytes(),before)
+        args.also[-1]='T002:implement'
+        flow.select_model(args)
+        ts=flow.validate(self.f,True)[2]
+        self.assertEqual(set(flow.model_selections(ts['T001'])),{'implement','review'})
+        self.assertEqual(set(flow.model_selections(ts['T002'])),{'implement'})
+        self.assertLess(path.read_text().index('模型选择'),path.read_text().index('## Next'))
+
+    def test_only_matching_confirmed_local_lessons_enter_prompts(self):
+        self.setup_delivery()
+        source=self.root/'specs/old/evidence'
+        source.mkdir(parents=True)
+        (source/'proof.md').write_text('fixture')
+        note=dict(repository='fixture',tag='局部展示',lesson='检查原跳转',approved=True,
+                  quote='同意复用',source='fixture',evidence='evidence/proof.md')
+        flow.put(source/'lessons.json',[note,*[{**note,**x} for x in (
+            {'tag':'其他'},{'approved':False},{'quote':''},{'repository':'other'},
+            {'evidence':'../001-contract/tasks.md'},{'evidence':'evidence/missing.md'})]])
+        _,plan,ts,_,_,pv=flow.validate(self.f)
+        task=ts['T001']
+        for phase in ('implement','review'):
+            context=flow.dispatch_context(self.f,task,phase,self.repo,plan,pv,[])
+            self.assertEqual(len(context['lessons']),1)
+            prompt=flow.phase_prompt(self.f,task,phase,'T001',context)
+            self.assertIn('检查原跳转',prompt)
+            self.assertIn('保留原有跳转目标',prompt)
+            self.assertNotIn('同意复用',prompt)
+
+    def test_report_preserves_unknowns_filters_window_and_counts_actual_findings(self):
+        self.evidence(phase='review',review_approved=False,summary=json.dumps({
+            'approved':False,'findings':[{'blocking':True,'message':'fixture issue'}]}))
+        source=self.f/'evidence'
+        row=dict(task_id='T001',at='2026-11-10T00:00:00Z',first_accepted=False,
+                 user_corrections=2,human_minutes=10,baseline_minutes=20,
+                 evidence='evidence/attempt-001/result.json')
+        flow.put(source/'feedback.json',[row,{**row,'at':'2026-11-11T00:00:00Z'}])
+        args=SimpleNamespace(since='2026-11-10T00:00:00Z',until='2026-11-11T00:00:00Z')
+        result=flow.model_report(args)
+        self.assertEqual(result['reviews_with_blockers'],{'numerator':1,'denominator':1})
+        metrics=result['feedback']['metrics']
+        self.assertEqual(metrics['user_corrections'],{'total':2,'samples':1})
+        self.assertIsNone(metrics['net_minutes']['total'])
+        self.assertIsNone(metrics['unrequested_changes']['total'])
+        self.assertEqual(metrics['first_accepted']['total'],0)
+        flow.put(source/'feedback.json',[{**row,'baseline_source':'fixture baseline'},row])
+        feedback=flow.model_report(args)['feedback']
+        self.assertEqual(feedback['metrics']['net_minutes'],{'total':10,'samples':1})
+        self.assertEqual(len(feedback['invalid']),1)
+
+
 class CompletionTests(FlowFixture):
     def test_current_passing_test_can_complete_task_and_parent(self):
         self.approve_all()

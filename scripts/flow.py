@@ -6,15 +6,14 @@ import shlex, shutil, signal, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 import yaml
 import notify
+import delivery
+from delivery import FlowError, require
 
 ROOT = Path(__file__).resolve().parents[1]
 STATUSES = {'待开发', '开发中', '测试中', '已完成', '异常', '等待用户', '等待接口'}
 FIELDS = ('仓库', '范围', '依赖', '类型', '独立检查', '验证命令', '状态', '下一步', '阻塞', '证据')
-VOLATILE = {'状态', '下一步', '阻塞', '证据', '最近执行', '待确认标识', '模型选择'}
-class FlowError(Exception): pass
+VOLATILE = {'状态', '下一步', '阻塞', '证据', '最近执行', '待确认标识', '模型选择', '验收记录'}
 
-def require(ok, message):
-    if not ok: raise FlowError(message)
 def now(): return dt.datetime.now(dt.timezone.utc).isoformat()
 def digest(value): return hashlib.sha256(value.encode() if isinstance(value, str) else value).hexdigest()
 def atomic(path, content):
@@ -75,18 +74,27 @@ def tasks(f):
     return out
 
 def update_task(f, task_id, **changes):
-    all_tasks=tasks(f);t=all_tasks[task_id];text=(f/'tasks.md').read_text();block=text[t['start']:t['end']]
+    t = tasks(f)[task_id]
+    text = (f/'tasks.md').read_text()
+    atomic(f/'tasks.md', render_update(text, t, changes))
+
+def render_update(text, t, changes):
+    block=text[t['start']:t['end']]
     for key,value in changes.items():
         require(key in VOLATILE,'不能通过进度更新改任务定义')
         rendered=json.dumps(value,ensure_ascii=False) if isinstance(value,(list,dict)) else str(value).replace('\n',' ')
         pattern=r'(^  - '+re.escape(key)+'：)[^\n]*$'
         if re.search(pattern,block,re.M):block=re.sub(pattern,lambda m:m[1]+rendered,block,flags=re.M)
-        else:block=block.rstrip()+'\n  - '+key+'：'+rendered+'\n\n'
+        else:
+            # Keep runtime fields above the next Markdown section heading.
+            heading = re.search(r'^#{1,6} ', block, re.M)
+            end = heading.start() if heading else len(block)
+            block = block[:end].rstrip() + '\n  - ' + key + '：' + rendered + '\n\n' + block[end:]
     if '状态' in changes:
         block=re.sub(r'^- \[[ xX]\]', '- [x]' if changes['状态']=='已完成' else '- [ ]',block,count=1)
         if changes['状态'] != '等待用户':
             block = re.sub(r'^  - 待确认标识：[^\n]*\n', '', block, flags=re.M)
-    atomic(f/'tasks.md',text[:t['start']]+block+text[t['end']:])
+    return text[:t['start']]+block+text[t['end']:]
 
 def spec_version(f):
     spec,body=document(f/'spec.md')
@@ -101,6 +109,13 @@ def plan_version(f, sv):
     definitions = tasks(f) if (f/'tasks.md').is_file() else {}
     defs = [{k: v for k, v in t.items() if k not in VOLATILE|{'checked','start','end','block'}}
             for t in definitions.values()]
+    for task in defs:
+        if '本轮目标' in task:
+            require(delivery.specific(task['本轮目标']), '本轮目标需具体')
+        if '依据路径' in task:
+            paths = delivery.labels(task, '依据路径')
+            require(all(delivery.local_proof(f, path) for path in paths), '依据路径必须指向本需求 evidence 内的文件')
+            task['依据路径'] = {path: file_hash(f/path) for path in sorted(paths)}
     return digest(sv+json.dumps(pm,ensure_ascii=False,sort_keys=True)+body+json.dumps(defs,ensure_ascii=False,sort_keys=True))
 
 def versions(f):
@@ -113,6 +128,8 @@ def configured_repos():
     return {k:Path(v).resolve() for k,v in d['repositories'].items()}
 
 def validate_spec(spec, repos):
+    if 'delivery' in spec:
+        require(type(spec['delivery']) is int and spec['delivery'] == 1, '不支持的 delivery 版本')
     sources = spec.get('sources')
     require(isinstance(sources, list) and sources and all(isinstance(source, str) and source.strip() for source in sources),
             '至少需要当前需求文档来源')
@@ -143,6 +160,7 @@ def validate(f, execution=False):
         kinds={k for t in ts.values() for k in t['类型']}
         require('联调' in kinds,'涉及接口的需求需要明确联调任务')
         if api['mock']:require('mock清理' in kinds,'mock 需求需要临时 mock 清理任务')
+    delivery.validate(spec, plan, ts)
     for t in ts.values():
         require(t['仓库'] in spec['repositories'],t['id']+' 仓库不在本需求范围')
         require(repos[t['仓库']].is_dir(),'目标仓库不存在')
@@ -160,7 +178,7 @@ def file_hash(p):
         for chunk in iter(lambda:stream.read(1024*1024),b''):h.update(chunk)
     return h.hexdigest()
 
-def fingerprint(repo, scopes):
+def scope_files(repo, scopes, *, attributes=False):
     entries={};ignored={'.git','node_modules','__pycache__','.venv','.next','dist'}
     def walk(p,ancestors):
         resolved=p.resolve();require(resolved.is_relative_to(repo),'范围内软链接越出仓库')
@@ -172,9 +190,15 @@ def fingerprint(repo, scopes):
     for scope in scopes:
         p=repo/scope;require(p.resolve().is_relative_to(repo),'代码范围越出仓库')
         for x in walk(p,set()):
-            if x.is_file():entries[str(x.relative_to(repo))]=file_hash(x)
+            if x.is_file():
+                entries[str(x.relative_to(repo))] = (
+                    [x.lstat().st_mode, os.readlink(x) if x.is_symlink() else None]
+                    if attributes else file_hash(x))
             elif not x.exists():entries[str(x.relative_to(repo))]='missing'
-    return digest(json.dumps(entries,sort_keys=True))
+    return entries
+
+def fingerprint(repo, scopes):
+    return digest(json.dumps(scope_files(repo, scopes),sort_keys=True))
 
 def feature_context(f):
     repos=configured_repos();sv,pv=versions(f)
@@ -191,12 +215,20 @@ def git_snapshot(repo):
         item=chunks[i];i+=1
         if not item:continue
         name=item[3:];path=repo/name
-        if any(part in ('.git','node_modules','__pycache__','.venv','.next','dist') for part in Path(name).parts):continue
+        if item[:2]=='??' and any(part in ('node_modules','__pycache__','.venv','.next','dist')
+                                  for part in Path(name).parts):
+            continue
         require(path.resolve().is_relative_to(repo),'Git 变更路径越出仓库')
-        changes[name]={'status':item[:2],'hash':file_hash(path) if path.is_file() else 'missing'}
+        changes[name]={'status':item[:2],'hash':file_hash(path) if path.is_file() else 'missing',
+                       'mode': path.lstat().st_mode if path.exists() or path.is_symlink() else None}
+        if path.is_symlink():
+            changes[name]['link'] = os.readlink(path)
         if item[0] in 'RC' or item[1] in 'RC':
             if i<len(chunks):changes[chunks[i]]={'status':'rename-source','hash':'missing'};i+=1
-    return {'head':head.stdout.decode().strip() if head.returncode==0 else 'unborn','changes':changes}
+    index = git('ls-files', '--stage', '-z')
+    require(index.returncode == 0, '无法核对 Git 暂存区')
+    return {'head':head.stdout.decode().strip() if head.returncode==0 else 'unborn',
+            'index': digest(index.stdout), 'changes':changes}
 
 def changed_outside(before,after,scopes):
     scopes=[os.path.normpath(x) for x in scopes]
@@ -262,7 +294,8 @@ def model_report(args):
     require(not args.since or since, '--since 需要带时区的 ISO 时间')
     require(not args.until or until, '--until 需要带时区的 ISO 时间')
     require(not (since and until) or since < until, '时间区间必须递增')
-    groups, sources, unreadable = {}, [], []
+    groups, sources, unreadable, direct = {}, [], [], []
+    reviews, with_findings = 0, 0
     for path in sorted((ROOT/'specs').glob('*/evidence/*/*.json')):
         if path.name not in ('result.json', 'model-check.json'):
             continue
@@ -274,6 +307,12 @@ def model_report(args):
             started = report_time(record.get('started_at'))
             require(started is not None, '缺少有效执行时间')
             if (since and started < since) or (until and started >= until):
+                continue
+            state = record.get('delivery_status', 'unrecorded')
+            require(state in ('delivered','blocked','waiting','unknown','unrecorded'), '实施结果格式无效')
+            if record.get('execution_channel') == 'main-session':
+                direct.append({'path': str(path.relative_to(ROOT)), 'started_at': record['started_at'],
+                               'delivery_status': record['delivery_status'], 'outcome': record['outcome']})
                 continue
             catalog = record.get('catalog') or {}
             require(isinstance(catalog, dict), '模型目录元数据格式无效')
@@ -301,13 +340,16 @@ def model_report(args):
             group = groups.setdefault(key, {'execution_channel': channel, 'provider': provider,
                 'model': model, 'phase': record['phase'], 'reasoning_effort': effort,
                 'observations': 0, 'calls': dict.fromkeys(('succeeded', 'failed', 'unknown', 'not_started'), 0),
-                'task_outcomes': {}, 'failure_categories': {}, 'repair_attempts': 0,
+                'task_outcomes': {}, 'delivery_statuses': {}, 'failure_categories': {}, 'repair_attempts': 0,
                 'actual_model_unknown': 0, 'execution_duration_samples': 0,
                 'execution_duration_total_seconds': 0, 'preflight_duration_samples': 0,
                 'preflight_duration_total_seconds': 0})
             group['observations'] += 1
             group['calls'][status] += 1
             group['task_outcomes'][outcome] = group['task_outcomes'].get(outcome, 0) + 1
+            if record['phase'] == 'implement' and path.name == 'result.json':
+                counts = group['delivery_statuses']
+                counts[state] = counts.get(state, 0) + 1
             if category:
                 group['failure_categories'][category] = group['failure_categories'].get(category, 0) + 1
             group['repair_attempts'] += bool(record.get('repair'))
@@ -316,9 +358,20 @@ def model_report(args):
             if elapsed is not None:
                 group[duration_kind+'_duration_samples'] += 1
                 group[duration_kind+'_duration_total_seconds'] += elapsed
+            if record['phase'] == 'review' and path.name == 'result.json' and 'review_approved' in record:
+                try:
+                    verdict = parse_review(record.get('summary') or '')
+                    findings = verdict.get('findings') if isinstance(verdict, dict) else None
+                    if (isinstance(findings, list) and isinstance(verdict.get('approved'), bool)
+                            and all(isinstance(x, dict) and isinstance(x.get('blocking'), bool)
+                                    and delivery.specific(x.get('message')) for x in findings)):
+                        reviews += 1
+                        with_findings += any(x['blocking'] for x in findings)
+                except (ValueError, AttributeError):
+                    pass
             sources.append({'path': str(path.relative_to(ROOT)), 'started_at': record['started_at'],
                             'call_status': status, 'classification_basis': observation.get('basis', 'unknown')})
-        except (OSError, ValueError, TypeError, FlowError):
+        except (OSError, ValueError, TypeError, KeyError, FlowError):
             unreadable.append(str(path.relative_to(ROOT)))
     for group in groups.values():
         denominator = group['calls']['succeeded'] + group['calls']['failed']
@@ -329,7 +382,9 @@ def model_report(args):
             total = group[kind+'_duration_total_seconds']
             group[kind+'_duration_mean_seconds'] = total/count if count else None
     return {'since': args.since, 'until': args.until, 'generated_at': now(),
-            'groups': [groups[key] for key in sorted(groups)], 'sources': sources,
+            'groups': [groups[key] for key in sorted(groups)], 'sources': sources, 'direct_attempts': direct,
+            'reviews_with_blockers': {'numerator': with_findings, 'denominator': reviews},
+            'feedback': delivery.feedback_window(ROOT, since, until, report_time, tasks),
             'unreadable_records': unreadable}
 
 def alive_group(pgid):
@@ -347,11 +402,19 @@ def stop_group(proc):
     require(not alive_group(proc.pid),'本次执行进程组未完全停止，必须人工核对')
 
 @contextlib.contextmanager
-def locked():
+def locked(*, closing=None):
     p=ROOT/'.specify/flow.lock';p.parent.mkdir(parents=True,exist_ok=True)
     with p.open('a+') as f:
         try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise FlowError('已有中心执行者；同一时间只接受一个写入执行')
+        # A direct writer lives across CLI invocations. Its pending evidence is the lease.
+        for path in (ROOT/'specs').glob('*/evidence/*/result.json'):
+            if path == closing:
+                continue
+            row = read(path)
+            require(isinstance(row, dict), '无法核对执行记录 '+str(path))
+            if row.get('execution_channel') == 'main-session' and row.get('outcome') == 'pending':
+                raise FlowError('主会话正在实施，先结束或核对中断批次 '+str(path.relative_to(ROOT)))
         yield f
 
 
@@ -390,21 +453,31 @@ def select_model(args):
     f = feature(args.feature)
     with locked():
         _, _, ts, _, _, pv = validate(f, True)
-        task = ts.get(args.task)
-        require(task and not task['checked'], '任务不存在或已完成')
         require(not any(d.get('outcome') == 'pending' for d in records(f)), '存在未结束批次，先核对执行与恢复，不能更改模型选择')
-        selections = model_selections(task)
+        targets = {args.task: [args.phase]}
+        for value in getattr(args, 'also', []):
+            task_id, _, phase = value.partition(':')
+            require(phase in ('implement', 'review'), '--also 格式为 Txxx:implement 或 Txxx:review')
+            targets.setdefault(task_id, []).append(phase)
         selection = {'channel': args.channel.strip(), 'model': args.model.strip(),
                      'effort': args.effort, 'quote': args.quote.strip(), 'source': args.source.strip(),
                      'plan_version': pv, 'selected_at': now()}
-        selections[args.phase] = selection
-        changes = {'模型选择': selections}
-        pending_key, model_key = task.get('待确认标识', ''), 'model-' + args.phase
-        if task['状态'] == '等待用户' and (pending_key == model_key or pending_key.startswith(model_key + '.')):
-            changes.update(状态='待开发' if args.phase == 'implement' else '测试中',
-                           下一步='按已保存的人工模型选择执行 ' + args.phase, 阻塞='无')
-        update_task(f, args.task, **changes)
-    return {'task': args.task, 'phase': args.phase, 'model_selection': selection}
+        require(all(k in ts and not ts[k]['checked'] for k in targets), '任务不存在或已完成')
+        text = (f/'tasks.md').read_text()
+        for key in sorted(targets, key=lambda k: ts[k]['start'], reverse=True):
+            task = ts[key]
+            selections = model_selections(task)
+            changes = {'模型选择': selections}
+            pending = task.get('待确认标识', '')
+            for phase in targets[key]:
+                selections[phase] = selection
+                model_key = 'model-' + phase
+                if task['状态'] == '等待用户' and (pending == model_key or pending.startswith(model_key + '.')):
+                    changes.update(状态='待开发' if phase == 'implement' else '测试中',
+                                   下一步='按已保存的人工模型选择执行 ' + phase, 阻塞='无')
+            text = render_update(text, task, changes)
+        atomic(f/'tasks.md', text)
+    return {'task': args.task, 'phase': args.phase, 'model_selection': selection, 'targets': targets}
 
 def confirmed_model(task, phase, pv, channel):
     selection = model_selections(task).get(phase)
@@ -458,9 +531,30 @@ def review_ok(verdict):
         if finding.get('blocking') is True or severity.lower() in {'critical','high','p0','p1'}:return False
     return True
 
-def phase_prompt(f,t,phase,problem):
-    skill='speckit-implement' if phase=='implement' else 'speckit-analyze'
+def dispatch_context(f, task, phase, repo, plan, pv, history):
+    if phase == 'test':
+        return {}
+    context = {}
+    prior = next((row for row in reversed(history)
+                  if row['task_id'] == task['id'] and row['phase'] == 'implement'), None)
+    if prior:
+        context['handoff'] = {'result': str(prior['_path'].relative_to(f)),
+                              'recovery': prior.get('recovery_evidence')}
+    if '风险' not in task:
+        return context
+    context['lessons'] = delivery.lessons(ROOT, f, task)
+    if phase == 'review':
+        files = scope_files(repo, task['范围'])
+        base = digest(pv + str(repo) + json.dumps(plan['api'], sort_keys=True))
+        context.update(review_files=files, review_base=base,
+                       review_scope=delivery.review_scope(task, history, files, base))
+    return context
+
+def phase_prompt(f,t,phase,problem,context=None):
+    if phase == 'test':
+        return ''
     model_policy='模型由使用方指定；需要指定或更换模型、推理档位或执行入口时先报告并等待使用方决定，不自行选择或替换。'
+    model_policy += delivery.prompt(t, context or {}, phase)
     if phase=='review':
         return model_policy + (
             f'独立代码检查，只读代码。读取 {f}/spec.md、plan.md、tasks.md 和本目录 AGENTS.md。'
@@ -471,26 +565,193 @@ def phase_prompt(f,t,phase,problem):
             'findings 每项必须是对象，含 severity(critical/high/medium/low/info)、blocking(boolean)、message(string)，'
             '无问题则为空数组。阻塞问题存在时 approved=false。'
         )
-    return model_policy+f'''按原生技能执行当前明确限定的子任务。完整读取 {ROOT}/.agents/skills/{skill}/SKILL.md，读取当前代码目录的 AGENTS.md、命中的仓库规则，以及 {f}/spec.md、plan.md、tasks.md。只实施 {t['id']}：{t['title']}；相关范围 {json.dumps(t['范围'],ensure_ascii=False)}，问题 {problem}。其它任务只是依赖上下文，不得提前实施或勾选。不得修改需求中心文件；任务状态由主流程写回。需要原生路径检查时从 {ROOT} 执行 .specify/scripts/bash/check-prerequisites.sh --paths-only --json，避免写当前功能指针。不得以模板为由新增无关配置，不提交或推送。业务或验收含糊时停止并报告，工具同错首次后最多额外两次。实际验证命令：{json.dumps(t['验证命令'],ensure_ascii=False)}。本次 CLI 成功不自动代表任务完成。最后只报告变更、实际验证、未解决问题及下一步，不写模型中间推理。'''
+    return model_policy + (
+        f'读取 {ROOT}/.agents/skills/speckit-implement/SKILL.md 和 {ROOT}/docs/workflow.md 的单任务执行规则，'
+        f'读取当前代码目录 AGENTS.md、命中的仓库规则和 {f}/spec.md、plan.md、tasks.md。'
+        f'只实施 {t["id"]}，范围 {json.dumps(t["范围"],ensure_ascii=False)}，问题 {problem}。'
+        '不勾选任务、不改需求中心、不增加无关配置、不提交或推送。验收含糊时停止并报告。'
+        f'验证命令 {json.dumps(t["验证命令"],ensure_ascii=False)}。'
+        '最后只输出 JSON 对象，status 为 delivered（已交付）、blocked（受阻）、waiting（等待决定或资料）'
+        '或 unknown（结果未知），summary 为具体变更、验证、未解决问题及下一步的字符串。暂停不得报 delivered。'
+    )
+
+
+def implementation_result(text):
+    try:
+        value = parse_review(text)
+    except ValueError:
+        return 'unknown'
+    if isinstance(value, dict) and delivery.specific(value.get('summary')):
+        if value.get('status') in ('delivered', 'blocked', 'waiting'):
+            return value['status']
+    return 'unknown'
+
+def prepare_attempt(f, args):
+    spec,plan,ts,repos,sv,pv=validate(f,True)
+    require(not spec.get('pending_decisions') and not plan.get('pending_decisions'), '需求或计划仍待确认')
+    require(args.task in ts,'任务不存在')
+    t = ts[args.task]
+    repo = repos[t['仓库']]
+    require(not t['checked'],'任务已完成；如需变更先更新范围并重新确认')
+    require(all(ts[x]['checked'] for x in t['依赖']),'前置任务未完成')
+    require(t['状态'] != '等待用户', '任务等待用户决定；记录回复并更新状态后再执行')
+    problem=args.problem or t['id'];history=history_check(f,t,problem,args.phase,args.repair,args.upgrade,args.replan)
+    if '联调' in t['类型'] and plan['api'].get('real_ready') is not True:
+        update_task(f, t['id'], 状态='等待接口', 下一步='用户提供真实接口就绪信息和地址后接续联调',
+                    阻塞='真实接口尚不可用')
+        raise FlowError('真实接口尚不可用，已记录等待接口')
+    prev=next((d for d in reversed(history) if d['task_id']==t['id'] and d['problem_id']==problem),None)
+    if args.previous:
+        prev=next((x for x in history if x['attempt_id']==args.previous),None)
+        require(prev is not None and prev['task_id']==t['id'] and prev['problem_id']==problem,'接续必须保持原任务与问题身份')
+        require(not alive_group(prev.get('pgid')),'旧执行进程仍活跃')
+    return plan,t,repo,sv,pv,problem,history,prev
+
+
+def attempt_record(f, args, task, repo, sv, pv, problem, prev, channel, selection):
+    record = dict(attempt_id=uuid.uuid4().hex[:12], task_id=task['id'], problem_id=problem,
+                  phase=args.phase, started_at=now(), outcome='pending', progress=None,
+                  repair=args.repair, upgrade=args.upgrade, replan=args.replan,
+                  previous_attempt=(prev or {}).get('attempt_id'), repo=str(repo), scope=task['范围'],
+                  context_version=context_version(f,repo,task), feature_context=feature_context(f),
+                  spec_version=sv, plan_version=pv, git_before=git_snapshot(repo),
+                  execution_channel=channel, actual_model='unknown')
+    if args.phase == 'implement':
+        record['delivery_status'] = 'unknown'
+    if selection:
+        record.update(model_selection=selection, model=selection['model'], reasoning_effort=selection.get('effort'))
+    return record
+
+
+def protected_files(f):
+    return {name:file_hash(f/name) if (f/name).is_file() else None
+            for name in ('spec.md','plan.md','tasks.md')}
+
+
+def attempt_path(f, attempt):
+    require(re.fullmatch(r'[A-Za-z0-9_-]+', attempt), '执行标识无效')
+    path = f/'evidence'/attempt/'result.json'
+    require(path.resolve() == path and path.is_file(), '执行证据不存在或路径异常')
+    return path
+
+
+def current_owner():
+    owner = os.environ.get('CODEX_THREAD_ID', '').strip()
+    require(owner, '缺少当前主会话标识，无法直接实施')
+    return owner
+
+
+def boot_identity():
+    """Optional local proof that no process from a previous boot can still run."""
+    try:
+        if sys.platform == 'darwin':
+            value = subprocess.check_output(['/usr/sbin/sysctl','-n','kern.bootsessionuuid'],
+                                            stderr=subprocess.DEVNULL, text=True, timeout=3)
+        elif sys.platform.startswith('linux'):
+            value = Path('/proc/sys/kernel/random/boot_id').read_text()
+        else:
+            return None
+        return digest(str(uuid.UUID(value.strip())))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def other_repositories(f, repo):
+    configured = configured_repos()
+    spec, _ = document(f/'spec.md')
+    return {name: digest(json.dumps(git_snapshot(configured[name]), sort_keys=True))
+            for name in spec['repositories'] if configured[name] != repo}
+
+
+def start_direct(args):
+    f = feature(args.feature)
+    require(f.parent == ROOT/'specs', '主会话试用仅支持 specs 下的一级需求目录')
+    with locked():
+        owner = current_owner()
+        original = protected_files(f)
+        source = (f/'tasks.md').read_text()
+        plan, task, repo, sv, pv, problem, history, prev = prepare_attempt(f, args)
+        selection = confirmed_model(task, 'implement', pv, 'main-session')
+        require((args.model, args.effort) == (selection['model'], selection.get('effort')),
+                '主会话声明的模型或档位与人工选择不一致')
+        record = attempt_record(f, args, task, repo, sv, pv, problem, prev, 'main-session', selection)
+        attempt = record['attempt_id']
+        path = f/'evidence'/attempt/'result.json'
+        require(path.resolve() == path, '直接实施证据目录不能通过软链接转移')
+        context = dispatch_context(f, task, 'implement', repo, plan, pv, history)
+        record.update(owner=owner, boot=boot_identity(), scope_before=scope_files(repo, task['范围']),
+                      attributes=scope_files(repo, task['范围'], attributes=True),
+                      other_repositories=other_repositories(f, repo), **context)
+        text = render_update(source, task, dict(
+            状态='开发中', 下一步='主会话实施后用 direct-end 核对', 阻塞='无', 最近执行=attempt))
+        require(digest(source) == original['tasks.md'] and versions(f) == (sv,pv)
+                and protected_files(f) == original, '开始期间需求文件变化，重新核对授权')
+        record['protected'] = original.copy()
+        record['protected']['tasks.md'] = digest(text)
+        path.parent.mkdir(parents=True)
+        put(path, record)
+        require(protected_files(f) == original, '登记期间需求文件变化，停止并核对本批次')
+        atomic(f/'tasks.md', text)
+        require(protected_files(f) == record['protected'] and versions(f) == (sv,pv),
+                '登记期间需求文件变化，停止并核对本批次')
+        return dict(attempt_id=attempt, owner=owner, task=task['id'], repo=str(repo), scope=task['范围'],
+                    problem=problem, context=delivery.prompt(task,context,'implement'))
+
+
+def finish_direct(args):
+    f = feature(args.feature)
+    path = attempt_path(f, args.attempt)
+    with locked(closing=path):
+        record = read(path)
+        require(record['execution_channel'] == 'main-session' and record['attempt_id'] == args.attempt
+                and record['outcome'] == 'pending', '不是待结束的主会话批次')
+        require(record['owner'] == current_owner(), '仅原主会话可结束此批次')
+        require(delivery.specific(args.summary), '需要具体实施结果或停止原因')
+        require(record['protected'] == protected_files(f), '需求文件已变化，先核对现场')
+        _, _, ts, repos, sv, pv = validate(f, True)
+        task = ts[record['task_id']]
+        repo = repos[task['仓库']]
+        require((sv,pv,str(repo)) == (record['spec_version'],record['plan_version'],record['repo']),
+                '需求、依据或仓库已变化，先核对现场')
+        before, after = record['git_before'], git_snapshot(repo)
+        outside = changed_outside(before, after, record['scope'])
+        require(not outside, '执行改动越出已确认任务范围：'+','.join(sorted(outside)))
+        require(before['head'] == after['head'] and before['index'] == after['index'],
+                'HEAD 或暂存区已变化，先核对现场')
+        attributes = scope_files(repo, record['scope'], attributes=True)
+        require(all(attributes[name] == old for name,old in record['attributes'].items()
+                    if name in attributes and old != 'missing' and attributes[name] != 'missing'),
+                '已有文件权限或链接变化，先核对现场')
+        initial, final = record['scope_before'], scope_files(repo, record['scope'])
+        delta = {name:final.get(name, 'missing') for name in initial.keys() | final.keys()
+                 if initial.get(name, 'missing') != final.get(name, 'missing')}
+        # A content-only manifest cannot acknowledge an unexpected mode or status change.
+        git_changes = changed_outside(before, after, [])
+        require(set(git_changes) <= delta.keys(), '存在无法归属的 Git 变化，先核对现场')
+        require(json.loads(args.changes) == delta, '实际改动与主会话声明的路径或指纹不符，先核对并发修改')
+        passed = args.status == 'delivered'
+        record.update(git_after=after, changes=delta, delivery_status=args.status,
+                      outcome='passed' if passed else 'failed', summary=args.summary, finished_at=now(),
+                      after_context=context_version(f,repo,task), after_feature_context=feature_context(f),
+                      progress=False)
+        require(record['other_repositories'] == other_repositories(f, repo),
+                '本需求其他仓库发生变化，先核对现场')
+        require(after == git_snapshot(repo) and final == scope_files(repo, record['scope'])
+                and attributes == scope_files(repo,record['scope'],attributes=True),
+                '核对期间代码发生变化，先检查并发修改')
+        require(record['protected'] == protected_files(f), '核对期间需求文件发生变化')
+        update_task(f, task['id'], 状态='测试中' if passed else '异常',
+                    下一步='运行已确认的测试及必要检查' if passed else '核对停止原因后接续',
+                    阻塞='无' if passed else args.summary, 证据=task['证据']+[str(path.relative_to(f))])
+        put(path, record)
+        return {k:record[k] for k in ('attempt_id','task_id','delivery_status','outcome','changes')}
+
 
 def execute(args):
     f=feature(args.feature)
     with locked() as lease:
         alive_group(os.getpid())  # Verify process inspection before dispatch, never after spawning.
-        spec,plan,ts,repos,sv,pv=validate(f,True);require(args.task in ts,'任务不存在');t=ts[args.task];repo=repos[t['仓库']]
-        require(not t['checked'],'任务已完成；如需变更先更新范围并重新确认')
-        require(all(ts[x]['checked'] for x in t['依赖']),'前置任务未完成')
-        require(t['状态'] != '等待用户', '任务等待用户决定；记录回复并更新状态后再执行')
-        problem=args.problem or t['id'];history=history_check(f,t,problem,args.phase,args.repair,args.upgrade,args.replan)
-        if '联调' in t['类型'] and plan['api'].get('real_ready') is not True:
-            update_task(f, t['id'], 状态='等待接口', 下一步='用户提供真实接口就绪信息和地址后接续联调',
-                        阻塞='真实接口尚不可用')
-            raise FlowError('真实接口尚不可用，已记录等待接口')
-        prev=next((d for d in reversed(history) if d['task_id']==t['id'] and d['problem_id']==problem),None)
-        if args.previous:
-            prev=next((x for x in history if x['attempt_id']==args.previous),None)
-            require(prev is not None and prev['task_id']==t['id'] and prev['problem_id']==problem,'接续必须保持原任务与问题身份')
-            require(not alive_group(prev.get('pgid')),'旧执行进程仍活跃')
+        plan,t,repo,sv,pv,problem,history,prev = prepare_attempt(f, args)
         if args.resume:
             inputs_file=ROOT/'.specify/workflows/runs'/args.resume/'inputs.json'
             require(inputs_file.is_file(),'原生 run 不存在')
@@ -533,13 +794,17 @@ def execute(args):
             model=args.model;effort=args.effort
         else:require(args.command in t['验证命令'],'测试命令必须在已确认任务中')
         require(5<=args.timeout<=3600,'单次超时范围 5–3600 秒')
-        attempt=uuid.uuid4().hex[:12];e=f/'evidence'/attempt;e.mkdir(parents=True)
-        before=context_version(f,repo,t);git_before=git_snapshot(repo)
-        record={'attempt_id':attempt,'task_id':t['id'],'problem_id':problem,'phase':args.phase,'started_at':now(),'outcome':'pending','progress':None,'repair':args.repair,'upgrade':args.upgrade,'replan':args.replan,'previous_attempt':(prev or {}).get('attempt_id'),'resume_run':args.resume,'repo':str(repo),'scope':t['范围'],'context_version':before,'feature_context':feature_context(f),'spec_version':sv,'plan_version':pv,'execution_channel':'codex-cli','actual_model':'unknown','model':model,'reasoning_effort':effort,'model_reason':args.why,'catalog':catalog,'command':args.command if args.phase=='test' else None,'git_before':git_before,'pgid':None}
-        if selection:record['model_selection']=selection
+        context = dispatch_context(f, t, args.phase, repo, plan, pv, history)
+        record = attempt_record(f, args, t, repo, sv, pv, problem, prev, 'codex-cli', selection)
+        attempt, git_before = record['attempt_id'], record['git_before']
+        e = f/'evidence'/attempt
+        e.mkdir(parents=True)
+        record.update(context, resume_run=args.resume, model=model, reasoning_effort=effort,
+                      model_reason=args.why, catalog=catalog, command=args.command if args.phase=='test' else None,
+                      pgid=None)
         put(e/'result.json',record)
         update_task(f,t['id'],状态='测试中' if args.phase in ('test','review') else '开发中',下一步=args.phase+' 执行中',阻塞='无',最近执行=attempt)
-        native_inputs={'feature':str(f.relative_to(ROOT)),'task_id':t['id'],'problem_id':problem,'phase':args.phase,'attempt_id':attempt,'plan_version':pv,'spec_version':sv,'code_dir':str(repo),'selected_model':model or '', 'model_reason':args.why or '', 'test_command':args.command or '', 'prompt':phase_prompt(f,t,args.phase,problem), 'previous_run_id':(prev or {}).get('run_id','') or ''}
+        native_inputs={'feature':str(f.relative_to(ROOT)),'task_id':t['id'],'problem_id':problem,'phase':args.phase,'attempt_id':attempt,'plan_version':pv,'spec_version':sv,'code_dir':str(repo),'selected_model':model or '', 'model_reason':args.why or '', 'test_command':args.command or '', 'prompt':phase_prompt(f,t,args.phase,problem,context), 'previous_run_id':(prev or {}).get('run_id','') or ''}
         step={'id':'work','timeout':args.timeout+30}
         if args.phase=='test':step.update(type='shell',run='{{ inputs.test_command }}')
         else:step.update(type='prompt',integration='codex',model='{{ inputs.selected_model }}',prompt='{{ inputs.prompt }}',capture=True,capture_max_bytes=120000)
@@ -557,7 +822,7 @@ def execute(args):
         if catalog and catalog.get('provider'):extra+=['-c','model_provider='+json.dumps(catalog['provider'])]
         if effort:extra+=['-c','model_reasoning_effort='+json.dumps(effort)]
         env['SPECKIT_INTEGRATION_CODEX_EXTRA_ARGS']=shlex.join(extra)
-        protected={name:digest((f/name).read_bytes()) for name in ('spec.md','plan.md','tasks.md')}
+        protected=protected_files(f)
         call_clock = time.monotonic()
         response_received, diagnostic, observation_stage = False, '', 'execution'
         try:
@@ -578,6 +843,7 @@ def execute(args):
             stopped = output.get('interrupted') or output.get('timed_out') or output.get('exit_code') in (130, -2, -15)
             if stopped:observation_stage = 'timeout' if output.get('timed_out') else 'interrupted'
             response_received = not stopped and proc.returncode==0 and native.get('status')=='completed' and output.get('exit_code')==0
+            record['process_succeeded'] = response_received
             diagnostic = model_diagnostics(str(output.get('stdout', '')))
             response_text = message_file.read_text() if args.phase != 'test' and message_file.is_file() else str(output.get('stdout', ''))
             require(not alive_group(proc.pid),'原生进程已返回但子进程仍活跃；不能判完成')
@@ -585,15 +851,23 @@ def execute(args):
             outside=changed_outside(git_before,record['git_after'],t['范围'])
             require(not outside,'执行改动越出已确认任务范围：'+','.join(outside))
             require(git_before['head']==record['git_after']['head'],'执行者改变了 Git HEAD，需核对')
-            untouched=all(digest((f/name).read_bytes())==h for name,h in protected.items())
+            untouched=protected_files(f)==protected and versions(f)==(sv,pv)
             require(untouched,'执行者修改了需求中心文档，必须核对，不能自动完成')
-            passed=not stopped and proc.returncode==0 and native.get('status')=='completed' and output.get('exit_code')==0
+            passed=response_received
             record.update(outcome='passed' if passed else 'failed',native_status=native.get('status'),summary=response_text[-24000:],error=None if passed else native.get('error','原生步骤未成功'))
+            if args.phase == 'implement' and passed:
+                status = implementation_result(response_text)
+                record['delivery_status'] = status
+                if status != 'delivered':
+                    record.update(outcome='failed', error='实施未交付：'+status+'，先核对本轮摘要和现场')
             if args.phase=='test':record['test_output']=str(output.get('stdout',''))[-24000:]+'\n'+str(output.get('stderr',''))[-24000:]
             if args.phase=='review' and passed:
                 try:verdict=parse_review(response_text)
                 except ValueError:verdict={}
                 record['review_approved']=review_ok(verdict)
+                if '风险' in t and record['review_approved']:
+                    record['preservation'] = verdict.get('preservation')
+                    record['review_approved'] = delivery.specific(record['preservation'])
                 if not record['review_approved']:record.update(outcome='failed',error='独立检查未批准或未返回有效结论')
         except (Exception,KeyboardInterrupt) as exc:
             if 'proc' in locals():stop_group(proc)
@@ -614,11 +888,25 @@ def execute(args):
         put(e/'result.json',record)
         if record['outcome']=='passed':update_task(f,t['id'],状态='测试中',下一步='核对结果并完成任务，或继续必要验证',阻塞='无',证据=t['证据']+[str((e/'result.json').relative_to(f))])
         else:update_task(f,t['id'],状态='异常',下一步='核对记录后修复/接续',阻塞=record.get('error') or '执行失败',证据=t['证据']+[str((e/'result.json').relative_to(f))])
-        return {k:v for k,v in record.items() if k not in ('test_output','summary')}
+        return {k:v for k,v in record.items() if k not in ('test_output','summary','review_files')}
 
 def approval(args):
     f=feature(args.feature)
     with locked():
+        if args.node=='combined':
+            spec,plan,ts,_,sv,pv = validate(f)
+            require(len(ts) == 1 and next(iter(ts.values())).get('风险') == '轻量',
+                    '仅轻量需求可合并确认')
+            require(args.quote.strip() and args.source.strip(), '确认必须有用户原话与来源')
+            require(not plan.get('pending_decisions') and
+                    not (set(spec.get('pending_decisions', {})) - {'combined'}),
+                    '有其他待确认事项，先处理再合并确认')
+            for name, field, version in [('spec.md','review_approval',sv), ('plan.md','plan_approval',pv)]:
+                meta,body = document(f/name)
+                meta[field] = {'version':version, 'quote':args.quote, 'source':args.source, 'at':now()}
+                meta.pop('pending_decisions', None)
+                write_document(f/name,meta,body)
+            return {'node':'combined', 'spec_version':sv, 'plan_version':pv}
         if args.node=='review':
             meta,_=document(f/'spec.md')
             validate_spec(meta, configured_repos())
@@ -633,6 +921,16 @@ def approval(args):
         write_document(p,meta,body)
     return {'node':args.node,'version':sv if args.node=='review' else pv}
 
+def verify_task(t, history, version, feature_version=None):
+    state = delivery.verification(t, history, version, feature_version)
+    require(state['delivery_status'] in (None, 'delivered'), t['id']+' 最近实施未交付，先核对并接续实施')
+    require(state['tests_current'], t['id']+' 缺少当前版本测试通过结果 '+str(state['missing_commands']))
+    require(state['aggregate_current'] is not False, '总体验证没有覆盖当前全部任务代码版本')
+    require(state['latest_passed'], t['id']+' 最近执行仍有失败或未知结果')
+    if t['独立检查']=='是':
+        require(state['review_current'], t['id']+' 缺少当前版本独立检查通过结论')
+    return state
+
 def completed(args):
     f=feature(args.feature)
     with locked():
@@ -643,25 +941,28 @@ def completed(args):
             require(t['状态'] != '等待用户', '任务等待用户决定；记录回复并更新状态后再完成')
             require(all(ts[x]['checked'] for x in t['依赖']),'依赖尚未完成')
             current=context_version(f,repo,t)
-            good=[d for d in history if d['task_id']==t['id'] and d['outcome']=='passed' and d['context_version']==current and d.get('after_context')==current]
-            last_test=next((d for d in reversed(history) if d['task_id']==t['id'] and d['phase']=='test'),None)
-            require(last_test and last_test in good,'没有对当前受测代码的真实测试通过结果')
-            latest=next((d for d in reversed(history) if d['task_id']==t['id']),None)
-            require(latest and latest['outcome']=='passed','最近执行仍有失败或未知结果')
-            if t['独立检查']=='是':
-                last_review=next((d for d in reversed(history) if d['task_id']==t['id'] and d['phase']=='review'),None)
-                require(last_review and last_review in good and last_review.get('review_approved'),'缺少当前版本独立检查通过结论')
-            update_task(f,t['id'],状态='已完成',下一步='无',阻塞='无')
+            verify_task(t,history,current)
+            changes = {}
+            if '风险' in t:
+                require(delivery.specific(getattr(args, 'acceptance', None)) and
+                        delivery.specific(getattr(args, 'preserved', None)),
+                        '主负责人需用 --acceptance 和 --preserved 说明验收与原行为保持证据')
+                changes['验收记录'] = {'version': current, 'acceptance': args.acceptance,
+                                      'preserved': args.preserved, 'at': now()}
+            update_task(f,t['id'],状态='已完成',下一步='无',阻塞='无',**changes)
             return {'task':t['id'],'status':'已完成'}
         require(all(t['checked'] for t in ts.values()),'仍有未完成任务')
         finals=[t for t in ts.values() if '总体验证' in t['类型']]
         require(finals,'至少一项任务需包含总体验证职责，可与小任务合并')
+        fc=feature_context(f)
         for t in ts.values():
             current=context_version(f,repos[t['仓库']],t)
-            require(any(d['task_id']==t['id'] and d['phase']=='test' and d['outcome']=='passed' and d.get('after_context')==current and d['context_version']==current for d in history),'已有测试证据因相关代码变化失效：'+t['id'])
-        fc=feature_context(f)
-        for t in finals:
-            require(any(d['task_id']==t['id'] and d['phase']=='test' and d['outcome']=='passed' and d.get('feature_context')==fc and d.get('after_feature_context')==fc for d in history),'总体验证没有覆盖当前全部任务代码版本')
+            verify_task(t,history,current,fc)
+            if '风险' in t:
+                proof = json.loads(t.get('验收记录','{}'))
+                require(isinstance(proof,dict) and proof.get('version') == current and
+                        all(delivery.specific(proof.get(k)) for k in ('acceptance','preserved')),
+                        t['id']+' 缺少当前版本主负责人验收记录')
         spec['development_status']='已完成';spec['final_verification']={'at':now(),'tasks':list(ts),'plan_version':pv}
         _,body=document(f/'spec.md');write_document(f/'spec.md',spec,body)
         return {'feature':str(f.relative_to(ROOT)),'status':'已完成','release':spec.get('release','未上线'),
@@ -681,13 +982,35 @@ def find_run(attempt):
 
 def settle(args):
     f=feature(args.feature)
-    with locked():
-        p=f/'evidence'/args.attempt/'result.json';require(p.is_file(),'执行证据不存在');d=read(p)
+    p=attempt_path(f,args.attempt)
+    with locked(closing=p):
+        d=read(p)
+        require(d['attempt_id']==args.attempt and not d.get('settled_at'), '批次不匹配或已核对')
         require(d['outcome'] in ('pending','unknown'),'仅核对未正常结束的批次')
         require(not alive_group(d.get('pgid')),'旧进程组仍活跃，禁止接手')
         require(args.evidence and args.reason,'接续需要现场核对依据与下一步')
         proof=(f/args.evidence).resolve();require(proof.is_relative_to(f) and proof.is_file(),'现场核对依据必须是本需求文件')
-        if not d.get('run_id'):d['run_id']=find_run(d['attempt_id'])
+        if d.get('execution_channel') == 'main-session':
+            require(getattr(args,'stopped_owner',None) == d['owner'], '必须确认原主会话及其子进程已停止')
+            if current_owner() != d['owner']:
+                boot = boot_identity()
+                require(boot and d.get('boot') and boot != d['boot'],
+                        '无法独立确认原主会话停止，请原会话核对后释放占用')
+            require(delivery.local_proof(f,args.evidence) and proof != p and delivery.specific(args.reason),
+                    '需在 evidence 内单独记录会话停止和现场核对依据')
+            recovery = read(proof)
+            require(isinstance(recovery,dict) and recovery.get('attempt_id') == args.attempt
+                    and recovery.get('owner') == d['owner'] and recovery.get('stopped') is True
+                    and all(delivery.specific(recovery.get(key)) for key in ('stop_evidence','workspace')),
+                    '恢复依据必须对应当前批次，明确执行者停止依据及现场差异')
+            d.update(settled_by=current_owner(), stopped_owner=d['owner'], recovery_hash=file_hash(proof))
+            # A changed document can be the very reason for recovery. Never overwrite it.
+            if d['protected'] != protected_files(f):
+                d.update(outcome='unknown',settled_at=now(),recovery_evidence=args.evidence,recovery_reason=args.reason)
+                put(p,d)
+                return {'settled':args.attempt,'next':'需求文件已变化，保留现场，核对任务状态与确认后再接续'}
+        elif not d.get('run_id'):
+            d['run_id']=find_run(d['attempt_id'])
         d.update(outcome='unknown',settled_at=now(),recovery_evidence=str(proof.relative_to(f)),recovery_reason=args.reason)
         put(p,d);update_task(f,d['task_id'],状态='异常',下一步=args.reason,阻塞='上次执行未正常结束，结果未知')
         return {'settled':args.attempt,'next':'使用 --previous 保持任务/问题身份，新建剩余阶段运行'}
@@ -695,7 +1018,7 @@ def settle(args):
 def assess(args):
     f=feature(args.feature)
     with locked():
-        p=f/'evidence'/args.attempt/'result.json';require(p.is_file(),'执行证据不存在');d=read(p)
+        p=attempt_path(f,args.attempt);d=read(p)
         require(d['outcome']!='pending','先核对执行是否结束')
         proof=(f/args.evidence).resolve();require(proof.is_relative_to(f) and proof.is_file(),'需本需求内可读证据')
         require(args.reason.strip(),'需说明证据带来的实质进展')
@@ -759,14 +1082,26 @@ def main():
     a=sub.add_parser('model-report', help='只读汇总执行通道与模型的调用观测')
     a.add_argument('--since', help='包含此带时区 ISO 时间之后的观测')
     a.add_argument('--until', help='不包含此带时区 ISO 时间及之后的观测')
-    a=sub.add_parser('approve');a.add_argument('feature');a.add_argument('node',choices=['review','plan']);a.add_argument('--quote',required=True);a.add_argument('--source',required=True)
+    a=sub.add_parser('approve');a.add_argument('feature');a.add_argument('node',choices=['review','plan','combined']);a.add_argument('--quote',required=True);a.add_argument('--source',required=True)
     a=sub.add_parser('select-model', help='记录使用方对任务阶段的模型选择，不代用户作决定')
     a.add_argument('feature');a.add_argument('task');a.add_argument('--phase',choices=['implement','review'],required=True)
     a.add_argument('--channel',required=True);a.add_argument('--model',required=True);a.add_argument('--effort')
     a.add_argument('--quote',required=True);a.add_argument('--source',required=True)
+    a.add_argument('--also',action='append',default=[],metavar='Txxx:phase',help='同一用户答复明确覆盖的其他任务阶段，可重复')
     a=sub.add_parser('run');a.add_argument('feature');a.add_argument('task');a.add_argument('--phase',choices=['implement','test','review'],required=True);a.add_argument('--problem');a.add_argument('--model');a.add_argument('--effort');a.add_argument('--why');a.add_argument('--command');a.add_argument('--timeout',type=int,default=300);a.add_argument('--resume');a.add_argument('--previous');
     for name in ('repair','upgrade','replan'):a.add_argument('--'+name,action='store_true')
+    a=sub.add_parser('direct-start', help='按已确认的主会话选择开始直接实施')
+    a.add_argument('feature');a.add_argument('task');a.set_defaults(phase='implement')
+    a.add_argument('--model', required=True);a.add_argument('--effort');a.add_argument('--previous');a.add_argument('--problem')
+    for name in ('repair','upgrade','replan'):a.add_argument('--'+name,action='store_true')
+    a=sub.add_parser('direct-end', help='原主会话核对实际变更并结束实施')
+    a.add_argument('feature');a.add_argument('attempt')
+    a.add_argument('--status', required=True, choices=['delivered','blocked','waiting','unknown'])
+    a.add_argument('--summary', required=True)
+    a.add_argument('--changes', required=True, help='相对路径到预期 SHA-256 的 JSON 对象，删除用 missing')
     a=sub.add_parser('complete');a.add_argument('feature');a.add_argument('--task');a.add_argument('--thread',default='')
+    a.add_argument('--acceptance', help='主负责人对验收标准的核验结果与依据')
+    a.add_argument('--preserved', help='主负责人对原有行为的核验结果与依据')
     a=sub.add_parser('request-decision', help='写入待确认事项并发送飞书提醒')
     a.add_argument('feature');a.add_argument('target', metavar='review|plan|Txxx')
     a.add_argument('--key', required=True);a.add_argument('--summary', required=True)
@@ -776,6 +1111,8 @@ def main():
     a.add_argument('--next',required=True);a.add_argument('--thread',default='');a.add_argument('--dry-run',action='store_true')
     for name in ('settle','assess'):
         a=sub.add_parser(name);a.add_argument('feature');a.add_argument('attempt');a.add_argument('--evidence',required=True);a.add_argument('--reason',required=True)
+    # settle is the only recovery path for an interrupted direct writer.
+    sub.choices['settle'].add_argument('--stopped-owner', help='已核实停止的原主会话标识')
     a=sub.add_parser('note');a.add_argument('feature');a.add_argument('task');a.add_argument('--status',choices=sorted(STATUSES-{'已完成', '等待用户'}),required=True,help='等待用户请用 request-decision');a.add_argument('--next',required=True);a.add_argument('--reason',default='无')
     args=p.parse_args()
     if args.action=='models':
@@ -783,8 +1120,16 @@ def main():
     elif args.action=='model-report':result=model_report(args)
     elif args.action=='check':
         f=feature(args.feature);s,pl,ts,r,sv,pv=validate(f,args.execution);result={'feature':args.feature,'tasks':{k:{x:v[x] for x in ('title','状态','下一步','阻塞')} for k,v in ts.items()},'spec_version':sv,'plan_version':pv}
+        history = records(f)
+        fc = feature_context(f)
+        for key, t in ts.items():
+            state = delivery.verification(t, history, context_version(f, r[t['仓库']], t), fc)
+            result['tasks'][key].update(风险=t.get('风险','旧版'), 独立检查=t['独立检查'],
+                                        verification=state, lessons=delivery.lessons(ROOT,f,t))
     elif args.action=='approve':result=approval(args)
     elif args.action=='select-model':result=select_model(args)
+    elif args.action=='direct-start':result=start_direct(args)
+    elif args.action=='direct-end':result=finish_direct(args)
     elif args.action=='run':result=execute(args)
     elif args.action=='complete':
         result=completed(args)

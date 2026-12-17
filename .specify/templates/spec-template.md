@@ -1,4 +1,5 @@
 ---
+delivery: 1
 sources: []
 repositories: []
 ui:
@@ -34,6 +35,10 @@ release: "未上线"
 ### Edge Cases
 
 - [Relevant boundary or error case]
+
+## Behavior boundaries
+
+[Identify what changes, what existing behavior must remain, and the source for each. Resolve open decisions with the user. For small changes one sentence per item is enough.]
 
 ## Requirements *(mandatory)*
 

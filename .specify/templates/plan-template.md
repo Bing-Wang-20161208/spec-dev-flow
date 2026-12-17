@@ -58,6 +58,10 @@ specs/[feature]/
 - **Base URL**: [User-provided URL, or leave empty while unavailable.]
 - **Mock plan**: [Whether a temporary mock is needed, its scope, and cleanup task if used.]
 
+## Risk and verification
+
+[Use the highest task risk for the overall plan. Explain the affected callers, existing behavior to preserve and how to check it. For a light task, combine the plan and review in one user decision and omit unused narrative sections. Keep the required metadata.]
+
 ## Execution Plan
 
 [Summarize task order, dependencies, manual model-choice questions, mock/API strategy, and test scope. Ask the user to specify the execution entry, model, and optional reasoning level before model execution; record the actual reply with `flow.py select-model`. Do not prefill an answer or choose a model for the user. Detailed tasks, model answers and live status remain in `tasks.md`.]
