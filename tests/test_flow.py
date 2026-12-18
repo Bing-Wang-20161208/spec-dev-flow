@@ -762,6 +762,11 @@ class DeliveryTests(FlowFixture):
         context=flow.dispatch_context(self.f,task,'review',self.repo,plan,pv,history)
         self.assertEqual(context['review_scope']['changed_files'],['src/one.py'])
         self.assertEqual(context['review_scope']['previous'],result['attempt_id'])
+        for phase in ('implement', 'review'):
+            with self.subTest(phase=phase):
+                prompt = flow.phase_prompt(self.f, task, phase, 'T001', context)
+                self.assertIn('按验收标准逐项核对必须保持的行为', prompt)
+                self.assertIn('记录核验步骤、实际结果和证据位置', prompt)
         for changes in ({'风险':'严格'},{'类型':['总体验证']}):
             self.assertEqual(flow.dispatch_context(self.f,{**task,**changes},'review',
                              self.repo,plan,pv,history)['review_scope']['mode'],'full')
