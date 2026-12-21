@@ -151,8 +151,8 @@ class FlowFixture(unittest.TestCase):
             previous=None, resume=resume, model=selected_model if phase!='test' else None, why='fixture current catalog' if phase!='test' else None, effort=effort,
             command='python -m unittest', timeout=5)
         def launch(*arguments, **options):
-            extra = flow.shlex.split(options['env']['SPECKIT_INTEGRATION_CODEX_EXTRA_ARGS'])
             if last_message is not None:
+                extra = flow.shlex.split(options['env']['SPECKIT_INTEGRATION_CODEX_EXTRA_ARGS'])
                 self.assertIn('--json', extra)
                 Path(extra[extra.index('--output-last-message')+1]).write_text(last_message)
             return proc

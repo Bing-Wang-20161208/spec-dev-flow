@@ -20,14 +20,14 @@ Spec Dev Flow 在 GitHub Spec Kit 之上补齐版本化确认、任务调度、�
 [经验复用与收益](docs/operations.md#经验复用与收益)。新模板在 spec 中声明 `delivery: 1`，
 已有需求不自动迁移。
 
-实施默认保留现有 CLI 流程。使用方也可选择[主会话直接实施](docs/workflow.md#主会话直接实施试用)，
-由同一会话在开始与结束之间修改代码，复用现有测试、独立检查和完成判定。
+支持[由当前 Agent 实施、另一会话独立检查](docs/workflow.md#外部-agent-执行)，也可选用 Codex CLI 派发。
+测试通过 Spec Kit 运行 Shell 命令，各入口共用验收规则。
 直接实施没有单独的进程沙箱，异常退出时按[主会话中断](docs/operations.md#主会话中断)核对。
 新入口仍处于试用阶段。
 
 ## 快速开始
 
-需要 Python 3.11、`uv`、Git 和可用的 Codex CLI。
+需要 Python 3.11、`uv` 和 Git。仅选择 `codex-cli` 派发时需要安装 Codex CLI。
 
 ```sh
 uv venv --python 3.11 .venv

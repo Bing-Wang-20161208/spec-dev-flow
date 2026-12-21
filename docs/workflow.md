@@ -113,9 +113,35 @@
 
 CLI 实施最后只输出 JSON 对象，如 `{"status":"delivered","summary":"已改文案并核对跳转，尚待正式测试"}`。`status` 可为 `delivered`、`blocked`、`waiting`、`unknown`。摘要应说明实际变更、验证、未解决问题及下一步。缺少有效结论时按未知交付处理。暂停或等待时先核对现场，需要用户决定时另用 `request-decision` 记录具体问题。重新实施沿用原问题标识与修复计数。
 
+## 外部 Agent 执行
+
+使用方选择外部工具时，由该工具中的实际执行会话运行以下命令。先按上文通过
+`select-model` 登记对应阶段的真实入口、模型及可选档位。框架核对声明、保存证据，
+由宿主工具启动 Agent 并选择模型。以下命令中的入口必须与登记值一致。仅在已选档位时加 `--effort`。
+
+每个执行会话通过环境变量 `FLOW_SESSION_ID` 提供稳定且唯一的非敏感会话标识。
+未设置时沿用 `CODEX_THREAD_ID`。标识由宿主或调用方提供，脚本只能检查一致性。
+同一批次开始、结束和恢复使用同一标识，禁止通过更换标识自行审查。
+直接执行期间由宿主控制权限，审查者应以只读方式访问业务代码。
+
+```sh
+# 实施会话在需求中心执行，按返回的 prompt 和范围完成修改
+.venv/bin/python scripts/flow.py direct-start specs/<feature> T001 --channel <入口> --phase implement --model '<型号>'
+.venv/bin/python scripts/flow.py direct-end specs/<feature> <批次> --status delivered --summary '<实测摘要>' --changes '<变更清单 JSON>'
+.venv/bin/python scripts/flow.py run specs/<feature> T001 --phase test --command '<已确认命令>'
+
+# 需要独立检查时，由另一会话使用审查阶段的入口和型号
+.venv/bin/python scripts/flow.py direct-start specs/<feature> T001 --channel <审查入口> --phase review --model '<型号>'
+.venv/bin/python scripts/flow.py direct-end specs/<feature> <审查批次> --status delivered --summary '<审查结论 JSON>' --changes '{}'
+```
+
+审查结论使用 `approved`、`summary`、`findings`，新版任务另需 `preservation`。
+`delivered` 表示交回结论，是否批准由脚本按相同审查规则判定。审查期间发生代码变化时先核对现场。
+实施和审查共用下文的变更核对、中断恢复和验收规则。受阻时用 `blocked` 等状态和具体原因结束。
+
 ## 主会话直接实施（试用）
 
-仅在使用方明确选择 `main-session`、主会话有可核实的 `CODEX_THREAD_ID`、具备目标仓库写入权限且无需独立沙箱时使用。原 CLI 通道继续可用。遇到需要更换入口的情况，先取得使用方新选择。下面的占位符均须替换，未指定档位时两个命令都省略 `--effort`。
+仅在使用方明确选择 `main-session`、主会话有可核实的会话标识、具备目标仓库写入权限且无需独立沙箱时使用。原 CLI 通道继续可用。遇到需要更换入口的情况，先取得使用方新选择。下面的占位符均须替换，未指定档位时两个命令都省略 `--effort`。
 
 ```sh
 .venv/bin/python scripts/flow.py select-model specs/<feature> T001 --phase implement \
@@ -133,7 +159,7 @@ CLI 实施最后只输出 JSON 对象，如 `{"status":"delivered","summary":"�
 - 只有原会话可以正常结束。逐个比对预期改动和实际差异，再提供相对路径到最终内容 SHA-256 的 JSON 对象。删除填 `missing`，没有内容差异填 `{}`。不得盲目采集全部当前差异作为自己的声明。遇到同文件并发修改、改名或无法确认的差异，保留现场并按[中断恢复](operations.md#主会话中断)处理。
 - 直接实施期间，未结束批次阻止其他流程写入。结束时核对本仓库的 HEAD、暂存区、已有文件权限和内容，同时对照本需求内其他仓库的 Git 快照。其他仓库有并发修改时也会暂停核对。
 - 占用只对经过本中心脚本的操作生效。快照无法还原中间写入、判断同一文件内每行的作者或覆盖所有忽略文件和构建缓存。需要强制隔离时选用受限执行器。正常结束和中断释放均优先回到原会话，详见[主会话中断](operations.md#主会话中断)。
-- 受阻也要结束本批次，使用相应状态并记录原因，再发起需要的确认。成功结束仅表示交付待验证。沿用 `run --phase test`，需要独立检查时另行核对审查入口和模型，执行 `run --phase review`。最后由主负责人核对实际效果与保留行为，用 `complete` 记录验收。不得以本会话自查冒充独立检查。
+- 受阻也要结束本批次，使用相应状态并记录原因，再发起需要的确认。成功结束仅表示交付待验证。沿用 `run --phase test`，需要独立检查时按已确认的审查入口使用另一会话直接执行或由 Codex CLI 派发。最后由主负责人核对实际效果与保留行为，用 `complete` 记录验收。不得以本会话自查冒充独立检查。
 
 ## 任务与执行
 

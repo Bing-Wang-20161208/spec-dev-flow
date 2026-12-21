@@ -212,6 +212,66 @@ class DeliveryResultTests(ExecutionFixture):
             self.assertEqual(flow.implementation_result(value), 'unknown')
 
 
+class ExternalAgentTests(ExecutionFixture):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, CODEX_THREAD_ID='', FLOW_SESSION_ID='author'))
+        self.enterContext(patch.object(flow, 'codex', side_effect=AssertionError('unexpected Codex lookup')))
+        self.setup_delivery(independent=True)
+        self.command = "grep -q '^value = 42$' src/one.py"
+        tasks = self.f/'tasks.md'
+        tasks.write_text(tasks.read_text().replace('python -m unittest', self.command))
+        self.approve_all()
+        for phase in ('implement', 'review'):
+            flow.select_model(Args(feature=self.feature_arg, task='T001', phase=phase, channel='external',
+                                   model='fixture', effort=None, quote='fixture selection', source='fixture'))
+
+    def args(self, phase):
+        return Args(feature=self.feature_arg, task='T001', phase=phase, channel='external', model='fixture',
+                    effort=None, repair=False, upgrade=False, replan=False, previous=None, problem=None,
+                    resume=None, command=self.command, why=None, timeout=20)
+
+    def finish(self, start, summary, changes=None):
+        return flow.finish_direct(Args(feature=self.feature_arg, attempt=start['attempt_id'], status='delivered',
+                                       summary=summary, changes=json.dumps(changes or {})))
+
+    def test_external_delivery_with_native_shell_and_independent_review(self):
+        start = flow.start_direct(self.args('implement'))
+        self.file.write_text('value = 42\n')
+        with patch.dict(os.environ, FLOW_SESSION_ID='reviewer'):
+            with self.assertRaisesRegex(flow.FlowError, '仅原'):
+                self.finish(start, 'other writer')
+            with self.assertRaisesRegex(flow.FlowError, '主会话'):
+                flow.start_direct(self.args('review'))
+        self.finish(start, 'updated value', {'src/one.py':flow.file_hash(self.file)})
+        # Process inspection can be restricted in a sandbox. Run the real Spec Kit shell.
+        with patch.object(flow, 'alive_group', return_value=False):
+            result = flow.execute(self.args('test'))
+        self.assertEqual((result['execution_channel'], result['outcome']), ('shell', 'passed'))
+        with self.assertRaisesRegex(flow.FlowError, '其他会话'):
+            flow.start_direct(self.args('review'))
+        os.environ['FLOW_SESSION_ID'] = 'reviewer'
+        review = flow.start_direct(self.args('review'))
+        self.assertIn('只读', review['prompt'])
+        verdict = dict(approved=True, summary='verified assignment', preservation='other file intact', findings=[])
+        self.assertTrue(self.finish(review, json.dumps(verdict))['review_approved'])
+        flow.completed(Args(feature=self.feature_arg, task='T001', acceptance='value verified', preserved='other intact'))
+        self.complete(None)
+        report = flow.model_report(Args(since=None, until=None))
+        self.assertEqual({row['phase'] for row in report['direct_attempts']}, {'implement', 'review'})
+        self.assertEqual(report['reviews_with_blockers']['denominator'], 1)
+
+    def test_review_rejects_changes_and_missing_preservation(self):
+        review = flow.start_direct(self.args('review'))
+        original = self.file.read_text()
+        self.file.write_text('value = 42\n')
+        verdict = json.dumps(dict(approved=True, summary='verified assignment', findings=[]))
+        with self.assertRaisesRegex(flow.FlowError, '独立检查期间'):
+            self.finish(review, verdict, {'src/one.py':flow.file_hash(self.file)})
+        self.file.write_text(original)
+        self.assertEqual(self.finish(review, verdict)['outcome'], 'failed')
+
+
 class DirectTests(ExecutionFixture):
     def setUp(self):
         super().setUp()

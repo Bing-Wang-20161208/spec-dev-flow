@@ -310,9 +310,22 @@ def model_report(args):
                 continue
             state = record.get('delivery_status', 'unrecorded')
             require(state in ('delivered','blocked','waiting','unknown','unrecorded'), '实施结果格式无效')
-            if record.get('execution_channel') == 'main-session':
+            if record['phase'] == 'review' and path.name == 'result.json' and 'review_approved' in record:
+                try:
+                    verdict = parse_review(record.get('summary') or '')
+                    findings = verdict.get('findings') if isinstance(verdict, dict) else None
+                    if (isinstance(findings, list) and isinstance(verdict.get('approved'), bool)
+                            and all(isinstance(x, dict) and isinstance(x.get('blocking'), bool)
+                                    and delivery.specific(x.get('message')) for x in findings)):
+                        reviews += 1
+                        with_findings += any(x['blocking'] for x in findings)
+                except (ValueError, AttributeError):
+                    pass
+            if is_direct(record):
                 direct.append({'path': str(path.relative_to(ROOT)), 'started_at': record['started_at'],
-                               'delivery_status': record['delivery_status'], 'outcome': record['outcome']})
+                               'execution_channel': record['execution_channel'], 'phase': record['phase'],
+                               'model': record.get('model'), 'reasoning_effort': record.get('reasoning_effort'),
+                               'delivery_status': record.get('delivery_status'), 'outcome': record['outcome']})
                 continue
             catalog = record.get('catalog') or {}
             require(isinstance(catalog, dict), '模型目录元数据格式无效')
@@ -358,17 +371,6 @@ def model_report(args):
             if elapsed is not None:
                 group[duration_kind+'_duration_samples'] += 1
                 group[duration_kind+'_duration_total_seconds'] += elapsed
-            if record['phase'] == 'review' and path.name == 'result.json' and 'review_approved' in record:
-                try:
-                    verdict = parse_review(record.get('summary') or '')
-                    findings = verdict.get('findings') if isinstance(verdict, dict) else None
-                    if (isinstance(findings, list) and isinstance(verdict.get('approved'), bool)
-                            and all(isinstance(x, dict) and isinstance(x.get('blocking'), bool)
-                                    and delivery.specific(x.get('message')) for x in findings)):
-                        reviews += 1
-                        with_findings += any(x['blocking'] for x in findings)
-                except (ValueError, AttributeError):
-                    pass
             sources.append({'path': str(path.relative_to(ROOT)), 'started_at': record['started_at'],
                             'call_status': status, 'classification_basis': observation.get('basis', 'unknown')})
         except (OSError, ValueError, TypeError, KeyError, FlowError):
@@ -413,7 +415,7 @@ def locked(*, closing=None):
                 continue
             row = read(path)
             require(isinstance(row, dict), '无法核对执行记录 '+str(path))
-            if row.get('execution_channel') == 'main-session' and row.get('outcome') == 'pending':
+            if is_direct(row) and row.get('outcome') == 'pending':
                 raise FlowError('主会话正在实施，先结束或核对中断批次 '+str(path.relative_to(ROOT)))
         yield f
 
@@ -531,6 +533,20 @@ def review_ok(verdict):
         if finding.get('blocking') is True or severity.lower() in {'critical','high','p0','p1'}:return False
     return True
 
+def record_review(record, task, text):
+    try:
+        verdict = parse_review(text)
+    except ValueError:
+        verdict = {}
+    approved = review_ok(verdict)
+    if '风险' in task and approved:
+        record['preservation'] = verdict.get('preservation')
+        approved = delivery.specific(record['preservation'])
+    record['review_approved'] = approved
+    if not approved:
+        record.update(outcome='failed', error='独立检查未批准或未返回有效结论')
+
+
 def dispatch_context(f, task, phase, repo, plan, pv, history):
     if phase == 'test':
         return {}
@@ -635,8 +651,12 @@ def attempt_path(f, attempt):
     return path
 
 
+def is_direct(record):
+    return record.get('direct') is True or record.get('execution_channel') == 'main-session'
+
+
 def current_owner():
-    owner = os.environ.get('CODEX_THREAD_ID', '').strip()
+    owner = os.environ.get('FLOW_SESSION_ID', '').strip() or os.environ.get('CODEX_THREAD_ID', '').strip()
     require(owner, '缺少当前主会话标识，无法直接实施')
     return owner
 
@@ -671,19 +691,25 @@ def start_direct(args):
         original = protected_files(f)
         source = (f/'tasks.md').read_text()
         plan, task, repo, sv, pv, problem, history, prev = prepare_attempt(f, args)
-        selection = confirmed_model(task, 'implement', pv, 'main-session')
+        channel = getattr(args, 'channel', 'main-session')
+        require(channel not in ('codex-cli', 'shell'), '该入口使用 run 执行')
+        selection = confirmed_model(task, args.phase, pv, channel)
+        if args.phase == 'review':
+            require(not any(row['task_id'] == task['id'] and row['phase'] == 'implement'
+                            and row.get('owner') == owner for row in history),
+                    '独立检查必须由其他会话执行')
         require((args.model, args.effort) == (selection['model'], selection.get('effort')),
                 '主会话声明的模型或档位与人工选择不一致')
-        record = attempt_record(f, args, task, repo, sv, pv, problem, prev, 'main-session', selection)
+        record = attempt_record(f, args, task, repo, sv, pv, problem, prev, channel, selection)
         attempt = record['attempt_id']
         path = f/'evidence'/attempt/'result.json'
         require(path.resolve() == path, '直接实施证据目录不能通过软链接转移')
-        context = dispatch_context(f, task, 'implement', repo, plan, pv, history)
-        record.update(owner=owner, boot=boot_identity(), scope_before=scope_files(repo, task['范围']),
+        context = dispatch_context(f, task, args.phase, repo, plan, pv, history)
+        record.update(direct=True, owner=owner, boot=boot_identity(), scope_before=scope_files(repo, task['范围']),
                       attributes=scope_files(repo, task['范围'], attributes=True),
                       other_repositories=other_repositories(f, repo), **context)
         text = render_update(source, task, dict(
-            状态='开发中', 下一步='主会话实施后用 direct-end 核对', 阻塞='无', 最近执行=attempt))
+            状态='测试中' if args.phase == 'review' else '开发中', 下一步='用 direct-end 核对本次执行', 阻塞='无', 最近执行=attempt))
         require(digest(source) == original['tasks.md'] and versions(f) == (sv,pv)
                 and protected_files(f) == original, '开始期间需求文件变化，重新核对授权')
         record['protected'] = original.copy()
@@ -695,7 +721,8 @@ def start_direct(args):
         require(protected_files(f) == record['protected'] and versions(f) == (sv,pv),
                 '登记期间需求文件变化，停止并核对本批次')
         return dict(attempt_id=attempt, owner=owner, task=task['id'], repo=str(repo), scope=task['范围'],
-                    problem=problem, context=delivery.prompt(task,context,'implement'))
+                    problem=problem, context=delivery.prompt(task,context,args.phase),
+                    prompt=phase_prompt(f, task, args.phase, problem, context))
 
 
 def finish_direct(args):
@@ -703,7 +730,7 @@ def finish_direct(args):
     path = attempt_path(f, args.attempt)
     with locked(closing=path):
         record = read(path)
-        require(record['execution_channel'] == 'main-session' and record['attempt_id'] == args.attempt
+        require(is_direct(record) and record['attempt_id'] == args.attempt
                 and record['outcome'] == 'pending', '不是待结束的主会话批次')
         require(record['owner'] == current_owner(), '仅原主会话可结束此批次')
         require(delivery.specific(args.summary), '需要具体实施结果或停止原因')
@@ -730,10 +757,19 @@ def finish_direct(args):
         require(set(git_changes) <= delta.keys(), '存在无法归属的 Git 变化，先核对现场')
         require(json.loads(args.changes) == delta, '实际改动与主会话声明的路径或指纹不符，先核对并发修改')
         passed = args.status == 'delivered'
-        record.update(git_after=after, changes=delta, delivery_status=args.status,
+        record.update(git_after=after, changes=delta,
                       outcome='passed' if passed else 'failed', summary=args.summary, finished_at=now(),
                       after_context=context_version(f,repo,task), after_feature_context=feature_context(f),
                       progress=False)
+        if record['phase'] == 'review':
+            require(not delta and before == after and record['feature_context'] == record['after_feature_context'],
+                    '独立检查期间代码发生变化，先核对现场')
+            if passed:
+                record_review(record, task, args.summary)
+                passed = record['review_approved']
+                record['progress'] = passed
+        else:
+            record['delivery_status'] = args.status
         require(record['other_repositories'] == other_repositories(f, repo),
                 '本需求其他仓库发生变化，先核对现场')
         require(after == git_snapshot(repo) and final == scope_files(repo, record['scope'])
@@ -741,10 +777,11 @@ def finish_direct(args):
                 '核对期间代码发生变化，先检查并发修改')
         require(record['protected'] == protected_files(f), '核对期间需求文件发生变化')
         update_task(f, task['id'], 状态='测试中' if passed else '异常',
-                    下一步='运行已确认的测试及必要检查' if passed else '核对停止原因后接续',
-                    阻塞='无' if passed else args.summary, 证据=task['证据']+[str(path.relative_to(f))])
+                    下一步='核对测试和审查证据后验收' if passed else '核对停止原因后接续',
+                    阻塞='无' if passed else record.get('error', args.summary), 证据=task['证据']+[str(path.relative_to(f))])
         put(path, record)
-        return {k:record[k] for k in ('attempt_id','task_id','delivery_status','outcome','changes')}
+        return {k:record[k] for k in ('attempt_id','task_id','delivery_status','review_approved','outcome','changes')
+                if k in record}
 
 
 def execute(args):
@@ -795,7 +832,8 @@ def execute(args):
         else:require(args.command in t['验证命令'],'测试命令必须在已确认任务中')
         require(5<=args.timeout<=3600,'单次超时范围 5–3600 秒')
         context = dispatch_context(f, t, args.phase, repo, plan, pv, history)
-        record = attempt_record(f, args, t, repo, sv, pv, problem, prev, 'codex-cli', selection)
+        channel = 'shell' if args.phase == 'test' else 'codex-cli'
+        record = attempt_record(f, args, t, repo, sv, pv, problem, prev, channel, selection)
         attempt, git_before = record['attempt_id'], record['git_before']
         e = f/'evidence'/attempt
         e.mkdir(parents=True)
@@ -815,13 +853,19 @@ def execute(args):
         specify=Path(sys.executable).with_name('specify');require(specify.is_file(),'请使用项目 .venv/bin/python 运行')
         command=[str(specify),'workflow','resume',args.resume,'--json'] if args.resume else [str(specify),'workflow','run',str(flow),'--json']
         for k,v in native_inputs.items():command+=['-i',k+'='+v]
-        env=os.environ.copy();env['SPECIFY_FEATURE_DIRECTORY']=str(f.relative_to(ROOT));env['PATH']=str(Path(codex()).parent)+os.pathsep+env.get('PATH','')
-        extra=['--ephemeral','--skip-git-repo-check','--sandbox','read-only' if args.phase=='review' else 'workspace-write','-C',str(repo)]
-        message_file=e/'last-message.txt'
-        if args.phase != 'test':extra+=['--json','--output-last-message',str(message_file)]
-        if catalog and catalog.get('provider'):extra+=['-c','model_provider='+json.dumps(catalog['provider'])]
-        if effort:extra+=['-c','model_reasoning_effort='+json.dumps(effort)]
-        env['SPECKIT_INTEGRATION_CODEX_EXTRA_ARGS']=shlex.join(extra)
+        env = os.environ.copy()
+        env['SPECIFY_FEATURE_DIRECTORY'] = str(f.relative_to(ROOT))
+        message_file = e/'last-message.txt'
+        if args.phase != 'test':
+            env['PATH'] = str(Path(codex()).parent) + os.pathsep + env.get('PATH','')
+            sandbox = 'read-only' if args.phase == 'review' else 'workspace-write'
+            extra = ['--ephemeral', '--skip-git-repo-check', '--sandbox', sandbox, '-C', str(repo),
+                     '--json', '--output-last-message', str(message_file)]
+            if catalog and catalog.get('provider'):
+                extra += ['-c','model_provider='+json.dumps(catalog['provider'])]
+            if effort:
+                extra += ['-c','model_reasoning_effort='+json.dumps(effort)]
+            env['SPECKIT_INTEGRATION_CODEX_EXTRA_ARGS'] = shlex.join(extra)
         protected=protected_files(f)
         call_clock = time.monotonic()
         response_received, diagnostic, observation_stage = False, '', 'execution'
@@ -862,13 +906,7 @@ def execute(args):
                     record.update(outcome='failed', error='实施未交付：'+status+'，先核对本轮摘要和现场')
             if args.phase=='test':record['test_output']=str(output.get('stdout',''))[-24000:]+'\n'+str(output.get('stderr',''))[-24000:]
             if args.phase=='review' and passed:
-                try:verdict=parse_review(response_text)
-                except ValueError:verdict={}
-                record['review_approved']=review_ok(verdict)
-                if '风险' in t and record['review_approved']:
-                    record['preservation'] = verdict.get('preservation')
-                    record['review_approved'] = delivery.specific(record['preservation'])
-                if not record['review_approved']:record.update(outcome='failed',error='独立检查未批准或未返回有效结论')
+                record_review(record, t, response_text)
         except (Exception,KeyboardInterrupt) as exc:
             if 'proc' in locals():stop_group(proc)
             record.update(outcome='unknown',error=str(exc))
@@ -990,7 +1028,7 @@ def settle(args):
         require(not alive_group(d.get('pgid')),'旧进程组仍活跃，禁止接手')
         require(args.evidence and args.reason,'接续需要现场核对依据与下一步')
         proof=(f/args.evidence).resolve();require(proof.is_relative_to(f) and proof.is_file(),'现场核对依据必须是本需求文件')
-        if d.get('execution_channel') == 'main-session':
+        if is_direct(d):
             require(getattr(args,'stopped_owner',None) == d['owner'], '必须确认原主会话及其子进程已停止')
             if current_owner() != d['owner']:
                 boot = boot_identity()
@@ -1090,14 +1128,16 @@ def main():
     a.add_argument('--also',action='append',default=[],metavar='Txxx:phase',help='同一用户答复明确覆盖的其他任务阶段，可重复')
     a=sub.add_parser('run');a.add_argument('feature');a.add_argument('task');a.add_argument('--phase',choices=['implement','test','review'],required=True);a.add_argument('--problem');a.add_argument('--model');a.add_argument('--effort');a.add_argument('--why');a.add_argument('--command');a.add_argument('--timeout',type=int,default=300);a.add_argument('--resume');a.add_argument('--previous');
     for name in ('repair','upgrade','replan'):a.add_argument('--'+name,action='store_true')
-    a=sub.add_parser('direct-start', help='按已确认的主会话选择开始直接实施')
-    a.add_argument('feature');a.add_argument('task');a.set_defaults(phase='implement')
+    a=sub.add_parser('direct-start', help='按已确认入口开始实施或独立检查')
+    a.add_argument('feature');a.add_argument('task')
+    a.add_argument('--channel', default='main-session')
+    a.add_argument('--phase', choices=['implement','review'], default='implement')
     a.add_argument('--model', required=True);a.add_argument('--effort');a.add_argument('--previous');a.add_argument('--problem')
     for name in ('repair','upgrade','replan'):a.add_argument('--'+name,action='store_true')
-    a=sub.add_parser('direct-end', help='原主会话核对实际变更并结束实施')
+    a=sub.add_parser('direct-end', help='原执行会话核对变更并结束本批次')
     a.add_argument('feature');a.add_argument('attempt')
     a.add_argument('--status', required=True, choices=['delivered','blocked','waiting','unknown'])
-    a.add_argument('--summary', required=True)
+    a.add_argument('--summary', required=True, help='实施摘要、停止原因或独立检查结论 JSON')
     a.add_argument('--changes', required=True, help='相对路径到预期 SHA-256 的 JSON 对象，删除用 missing')
     a=sub.add_parser('complete');a.add_argument('feature');a.add_argument('--task');a.add_argument('--thread',default='')
     a.add_argument('--acceptance', help='主负责人对验收标准的核验结果与依据')

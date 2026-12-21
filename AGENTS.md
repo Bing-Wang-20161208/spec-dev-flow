@@ -39,7 +39,7 @@
 - 接收、澄清、拆分前读[需求与拆分](docs/workflow.md#需求与拆分)，使用原生 Spec Kit skills。评审前取得 UI 是否需要的用户决定。真实接口就绪与地址只接受用户明确提供的信息。联调等待不轮询。
 - 需求/UI 评审与执行计划均用 `approve` 保存真实用户原话、来源和版本。禁止代批。变更先回写原生文件，重核受影响的确认、选模和证据。
 - 计划确认时集中询问已知阶段的[人工模型选择](docs/configuration.md#人工模型选择)。首次指定、入口、型号、档位或范围失效时先 `request-decision`，答复后 `select-model`。同一有效范围可沿用。未答不派发，不代选、不自动换模。
-- 实施前读[单任务执行规则](docs/workflow.md#单任务执行规则)，运行 `check --execution`。保留 CLI 入口，只有明确选择主会话时才用 `direct-start` 与 `direct-end`。交接只给交付结果、证据、剩余问题和下一步核对事项。已启动的长任务按[等待执行结果](docs/operations.md#等待执行结果)跟进。
+- 实施前读[单任务执行规则](docs/workflow.md#单任务执行规则)，运行 `check --execution`。按使用方选择执行。外部 Agent 或主会话按[直接执行规则](docs/workflow.md#外部-agent-执行)用 `direct-start` 与 `direct-end`，独立检查交给另一会话。仅 `codex-cli` 通过 `run` 派发模型任务。测试统一用 `run --phase test`。交接只给交付结果、证据、剩余问题和下一步核对事项。已启动的长任务按[等待执行结果](docs/operations.md#等待执行结果)跟进。
 - 失败时先读[重试与停止](docs/operations.md#重试与停止)，保持同一问题的累计限制。中断时按[恢复规则](docs/operations.md#异常中断)核对原生记录、旧执行者、子进程和实际差异。旧执行者未确认停止禁止接手。未知不算通过。
 - 需用户介入时先记录事实，按[通知规则](docs/operations.md#请求用户决定)用稳定 key 发起确认并报告投递状态。飞书仅提醒，不作为确认。禁止读取、回显或传递 Webhook 与密钥。
 - 验收前读[风险与验收](docs/workflow.md#风险与验收)，主 Agent 独立核对用户意图、代码差异、原行为、未覆盖项。禁止只凭执行成功判定完成。

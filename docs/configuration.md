@@ -2,7 +2,7 @@
 
 ## 环境
 
-需要 Python 3.11、[uv](https://docs.astral.sh/uv/)、Git 和已登录的 Codex CLI。项目锁定
+需要 Python 3.11、[uv](https://docs.astral.sh/uv/)、Git。选择 Codex CLI 派发时还需安装并登录该工具。项目锁定
 Spec Kit 1.3.3，实际版本由 `requirements.lock` 决定。
 
 ```sh
@@ -60,7 +60,7 @@ repositories:
 
 ### 现有 CLI 辅助入口
 
-`flow.py run` 当前仍通过 Codex CLI 执行，并未因通用问答规则而支持其他执行工具。
+`flow.py run --phase test` 经 Spec Kit 执行 Shell 命令。外部 Agent 通过[直接执行](workflow.md#外部-agent-执行)实施和审查。
 本机默认保持 `provider: null`，不覆盖该 CLI 的当前配置；只有明确需要覆盖时才填写
 本机已配置的 provider 名称，不要保存模型 ID 或凭据。
 
@@ -71,7 +71,7 @@ repositories:
 ```
 
 命令通过 `codex debug models` 读取该 CLI 当前配置提供的目录，仅辅助回答，不负责选择。
-`flow.py run` 首先要求对应阶段有当前计划版本的 `codex-cli` 人工选择；可省略 `--model`
+`flow.py run` 派发实现或审查时首先要求对应阶段有当前计划版本的 `codex-cli` 人工选择；可省略 `--model`
 和 `--effort` 以使用已保存值，显式传参必须与用户选择一致。随后校验目录和推理档位；
 读取或校验失败时停止派发，不回退到旧清单或预设型号。目录可见不保证本次调用成功，
 实际可调用性仍结合执行结果和 `model-report` 观测核对。后续无法确认实际下游模型或用量时，
@@ -84,8 +84,8 @@ repositories:
 
 | 执行入口 | 模型范围与调用方式 |
 | --- | --- |
-| `flow.py run` | 经 Spec Kit 调用 `codex exec`。核对人工选择后校验当前 CLI 目录，并传入已确认模型及推理档位。 |
-| 主会话直接实施（试用） | `main-session` 仅用于实施。`direct-start` 核对声明的模型与档位和使用方答复一致，不能自动验证或切换桌面会话模型。实际身份不可核实时记录未知。 |
+| `run --phase implement/review` | 经 Spec Kit 调用 `codex exec`。核对人工选择后校验当前 CLI 目录，并传入已确认模型及推理档位。 |
+| 直接执行 | `direct-start --channel <入口> --phase <阶段>` 由当前工具实施或独立检查，默认值为 `main-session` 和 `implement`。`direct-start` 核对声明的模型与档位和使用方答复一致，不能自动验证或切换桌面会话模型。实际身份不可核实时记录未知。 |
 | 当前会话的内置子 Agent 工具 | 使用方指定该工具支持的模型；仅能继承时需先说明限制并取得决定。 |
 | 独立会话或其他执行工具 | 由使用方指定入口和模型，按工具实际能力执行并记录证据。创建会话遵循工具的用户授权要求。 |
 
