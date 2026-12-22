@@ -16,6 +16,14 @@ $ARGUMENTS
 
 You **MUST** consider the user input before proceeding (if not empty).
 
+For this project's managed flow, follow the native task template and the
+decomposition and verification rules in `docs/workflow.md`. Use the setup, source
+documents and hooks below. Use the project's task structure for managed plans.
+Split by independently verifiable outcomes, retaining actual prerequisites and
+shared-write constraints. Give each owner the references and targeted commands
+needed to implement, test and fix the task. Include integration checks for gaps
+across tasks and reuse current task evidence.
+
 ## Pre-Execution Checks
 
 **Check for extension hooks (before tasks generation)**:
@@ -76,11 +84,10 @@ The tasks.md should be immediately executable - each task must be specific enoug
 
 ## Task Generation Rules
 
-**CRITICAL**: Tasks MUST be organized by user story to enable independent implementation and testing.
+For standalone plans, organize tasks by user story and create separate test tasks
+only when requested.
 
-**Tests are OPTIONAL**: Only generate test tasks if explicitly requested in the feature specification or if user requests TDD approach.
-
-### Checklist Format (REQUIRED)
+### Checklist Format (standalone plans)
 
 Every task MUST strictly follow this format:
 
@@ -112,7 +119,7 @@ Every task MUST strictly follow this format:
 - ❌ WRONG: `- [ ] [US1] Create User model` (missing Task ID)
 - ❌ WRONG: `- [ ] T001 [US1] Create model` (missing file path)
 
-### Task Organization
+### Task Organization (standalone plans)
 
 1. **From User Stories (spec.md)** - PRIMARY ORGANIZATION:
    - Each user story (P1, P2, P3...) gets its own phase
@@ -138,7 +145,7 @@ Every task MUST strictly follow this format:
    - Foundational/blocking tasks → Foundational phase (Phase 2)
    - Story-specific setup → within that story's phase
 
-### Phase Structure
+### Phase Structure (standalone plans)
 
 - **Phase 1**: Setup (project initialization)
 - **Phase 2**: Foundational (blocking prerequisites - MUST complete before user stories)

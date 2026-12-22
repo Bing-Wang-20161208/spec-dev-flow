@@ -1,4 +1,5 @@
 ---
+scoped_verification: true
 api:
   confirmed: null
   needed: null
@@ -24,7 +25,7 @@ api:
 
 **Primary Dependencies**: [Relevant existing dependencies]
 
-**Testing**: [Commands and approach from target repository]
+**Testing**: [Targeted repository commands for changed and affected behavior. Reuse current task evidence in final verification and list the integration coverage still needed.]
 
 **Constraints**: [Relevant constraints or unresolved questions]
 

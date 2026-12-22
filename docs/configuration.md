@@ -24,7 +24,7 @@ git config core.hooksPath .githooks
 
 | 文件 | 用途 |
 | --- | --- |
-| `.specify/flow.local.yml` | Codex provider 和代码仓库路径 |
+| `.specify/flow.local.yml` | Codex provider、代码仓库路径和基线分支例外 |
 | `.specify/publish.local.json` | 发布时拦截的本机关键词 |
 | `.specify/notifications.local.json` | 可选飞书机器人配置 |
 
@@ -43,6 +43,16 @@ repositories:
 
 `repositories` 的键是任务使用的别名，值是独立 Git 仓库的绝对路径。一个流程中心可以绑定多个
 仓库，但每个任务的仓库和文件范围仍须明确。
+
+[准备需求分支](workflow.md#准备需求分支)默认使用最新的 `origin/develop`。只有使用方已确认
+其他基线时，才在同一配置文件顶层按仓库别名填写例外。分支名省略 `origin/` 前缀。
+
+```yaml
+branch_bases:
+  app: main
+```
+
+此例中 `app` 使用 `origin/main`，`admin` 仍使用 `origin/develop`。远端缺少指定分支时停止。
 
 目标仓库的编码规范、依赖版本、启动方式和验证命令以该仓库就近的 `AGENTS.md` 与项目文档为准。
 

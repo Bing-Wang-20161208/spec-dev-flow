@@ -2,7 +2,7 @@
 
 **Input**: `spec.md` and `plan.md` in this feature directory
 
-**Minimum**: Keep at least one task. Small work may combine implementation and total verification. Reading files and running individual commands belong inside a task, not in separate tasks.
+**Task size**: Use one task per independently verifiable outcome. Keep actual dependencies explicit. Small work may combine implementation and total verification.
 
 ## Phase 1: Implementation and Verification
 
@@ -17,11 +17,13 @@
   - 允许改变：<本任务具体新增或改变的行为>
   - 必须保持：<相关原行为的触发条件和预期结果，或明确的隔离边界>
   - 依据：<需求条款和原有行为的代码、调用方或测试位置>
+  - 任务上下文：<相关 UI 或契约位置、公共约定、必要的前置交付和调用方>
   - 验收标准：<变更和必须保持行为各自的验证步骤与预期结果>
   - 停止条件：<需用户补充决定或升级风险的具体情况>
   - 经验标签：[]
   - 独立检查：<是或否>
   - 验证命令：["<actual command from repository guidance>"]
+  - 验证范围：{"<same command>":{"app":["<repository-relative implementation, test and relevant dependency paths>"]}}
   - 状态：待开发
   - 下一步：按已确认范围实施并运行验证
   - 阻塞：无

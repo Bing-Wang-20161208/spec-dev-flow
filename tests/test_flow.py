@@ -641,7 +641,10 @@ class ApprovalTests(FlowFixture):
 
 
 class DeliveryTests(FlowFixture):
-    def setup_delivery(self, risk='标准', *, independent=False, kinds=('研发','总体验证'), **extra):
+    def setup_delivery(self, risk='标准', *, independent=False, kinds=('研发','总体验证'), real_branches=False, **extra):
+        # Synthetic delivery cases have no origin. BranchTests uses real repositories.
+        if not real_branches:
+            self.enterContext(patch.object(flow.branches, 'ensure', return_value={}))
         self.edit_meta('spec.md', delivery=1)
         self.write_tasks(self.task(independent=independent, kinds=kinds))
         fields = {'允许改变':'只调整提示文案', '必须保持':'保留原有跳转目标', '依据':'原入口和当前需求',
@@ -1041,13 +1044,98 @@ class NativeResultContractTests(FlowFixture):
             self.complete()
 
 
+class ScopedVerificationTests(FlowFixture):
+    def set_scope(self, task_id, coverage):
+        path = self.f/'tasks.md'
+        task = flow.tasks(self.f)[task_id]
+        text = path.read_text()
+        path.write_text(text[:task['end']].rstrip() + '\n  - 验证范围：' +
+                        json.dumps(coverage) + '\n\n' + text[task['end']:])
+
+    def scoped_pass(self, task='T001', command='python -m unittest', **details):
+        definition = flow.tasks(self.f)[task]
+        version = flow.test_contexts(self.f, definition)[command]
+        return self.evidence(task=task, command=command, test_context=version,
+                             after_test_context=version, git_before={'head': 'fixture'},
+                             git_after={'head': 'fixture'}, **details)
+
+    def test_parent_reuses_integration_evidence_when_an_unrelated_task_is_retested(self):
+        cmd = 'python -m unittest'
+        self.write_tasks(self.task(kinds=('实现',)), self.task('T002', scope=('src/two.py',)))
+        self.set_scope('T001', {cmd: {'fixture': ['src/one.py']}})
+        self.set_scope('T002', {cmd: {'fixture': ['src/two.py']}})
+        self.approve_all()
+        self.scoped_pass('T001')
+        self.scoped_pass('T002')
+        self.complete('T001')
+        self.complete('T002')
+        (self.repo/'src/one.py').write_text('value = 3\n')
+        with self.assertRaisesRegex(flow.FlowError, 'T001 缺少当前版本测试'):
+            self.complete(None)
+        flow.update_task(self.f, 'T001', 状态='测试中')
+        self.scoped_pass('T001')
+        self.complete('T001')
+        self.assertEqual(self.complete(None)['status'], '已完成')
+
+    def test_changing_shared_input_invalidates_only_commands_that_use_it(self):
+        first, second = 'test view', 'test contract'
+        task = self.task()
+        task['验证命令'] = [first, second]
+        self.write_tasks(task)
+        self.set_scope('T001', {first: {'fixture': ['src/one.py']},
+                                 second: {'fixture': ['src/one.py', 'src/two.py']}})
+        self.approve_all()
+        self.scoped_pass(command=first)
+        self.scoped_pass(command=second)
+        (self.repo/'src/two.py').write_text('value = 4\n')
+        with self.assertRaisesRegex(flow.FlowError, r"\['test contract'\]"):
+            self.complete()
+        self.scoped_pass(command=second)
+        self.assertEqual(self.complete()['status'], '已完成')
+
+    def test_later_failure_or_mutation_supersedes_a_scoped_pass(self):
+        cmd = 'python -m unittest'
+        self.set_scope('T001', {cmd: {'fixture': ['src/one.py']}})
+        self.approve_all()
+        self.scoped_pass()
+        self.scoped_pass(outcome='failed')
+        with self.assertRaisesRegex(flow.FlowError, '缺少当前版本测试'):
+            self.complete()
+        self.scoped_pass(after_feature_context='changed-during-test')
+        with self.assertRaisesRegex(flow.FlowError, '缺少当前版本测试'):
+            self.complete()
+
+    def test_native_run_emits_reusable_scoped_evidence(self):
+        self.set_scope('T001', {'python -m unittest': {'fixture': ['src/one.py']}})
+        record = self.run_fake_test()
+        self.assertEqual(record['outcome'], 'passed')
+        self.assertEqual(record['test_context'], record['after_test_context'])
+        self.assertEqual(self.complete()['status'], '已完成')
+
+    def test_scope_must_match_approved_commands_and_repositories(self):
+        self.edit_meta('plan.md', scoped_verification=True)
+        with self.assertRaisesRegex(flow.FlowError, '缺少逐命令验证范围'):
+            flow.validate(self.f)
+        with self.subTest('unregistered command'):
+            self.set_scope('T001', {'test other': {'fixture': ['src/one.py']}})
+            with self.assertRaisesRegex(flow.FlowError, '逐条对应验证命令'):
+                flow.validate(self.f)
+        with self.subTest('unregistered repository'):
+            self.write_tasks(self.task())
+            self.set_scope('T001', {'python -m unittest': {'other': ['src/one.py']}})
+            with self.assertRaisesRegex(flow.FlowError, '验证范围的仓库不在本需求范围'):
+                flow.validate(self.f)
+
+
 class ImplementationPromptTests(FlowFixture):
-    def test_prompt_leaves_internal_agent_orchestration_unspecified(self):
+    def test_prompt_assigns_full_task_to_one_agent_and_references_relevant_context(self):
         self.write_tasks(self.task())
         prompt = flow.phase_prompt(
             self.f, flow.tasks(self.f)['T001'], 'implement', 'T001'
         )
         self.assertIn('只实施 T001', prompt)
+        self.assertIn('默认不再启动子 Agent', prompt)
+        self.assertIn('仅按需定位', prompt)
         for phrase in ('自行委派', '切模型', '一层子 Agent', '最多两个'):
             with self.subTest(phrase=phrase):
                 self.assertNotIn(phrase, prompt)

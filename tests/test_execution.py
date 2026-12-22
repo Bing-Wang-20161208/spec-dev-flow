@@ -212,6 +212,29 @@ class DeliveryResultTests(ExecutionFixture):
             self.assertEqual(flow.implementation_result(value), 'unknown')
 
 
+class ScopedNativeTest(ExecutionFixture):
+    def test_native_shell_reuse_requires_stable_declared_input(self):
+        cmd = "grep -q '^value = 1$' src/one.py"
+        task = self.task()
+        task['验证命令'] = [cmd]
+        self.write_tasks(task)
+        with (self.f/'tasks.md').open('a') as stream:
+            stream.write('  - 验证范围：' + json.dumps({cmd: {'fixture': ['src/one.py']}}) + '\n')
+        self.approve_all()
+        with patch.object(flow, 'alive_group', return_value=False):
+            result = flow.execute(Args(
+                feature=self.feature_arg, task='T001', phase='test', command=cmd,
+                problem=None, previous=None, resume=None, repair=False, upgrade=False,
+                replan=False, why=None, timeout=20))
+        self.assertEqual(result['outcome'], 'passed')
+        (self.repo/'src/two.py').write_text('value = 10\n')
+        self.assertEqual(self.complete()['status'], '已完成')
+        self.complete(None)
+        self.file.write_text('value = 42\n')
+        with self.assertRaisesRegex(flow.FlowError, '缺少当前版本测试'):
+            self.complete(None)
+
+
 class ExternalAgentTests(ExecutionFixture):
     def setUp(self):
         super().setUp()
@@ -472,3 +495,101 @@ class DirectTests(ExecutionFixture):
         (second/'unrelated').write_text('unexpected')
         with self.assertRaisesRegex(flow.FlowError,'其他仓库'):
             self.end(attempt)
+
+
+class BranchTests(ExecutionFixture):
+    def setUp(self):
+        super().setUp()
+        self.setup_delivery(real_branches=True)
+        self.approve('review')
+        self.approve('plan')
+        self.remote = self.root/'remote.git'
+        self.git('init', '-q', '--bare', str(self.remote))
+        self.git('remote', 'add', 'origin', str(self.remote))
+        self.git('push', '-q', 'origin', 'HEAD:develop')
+        self.original = self.git('branch', '--show-current')
+        self.branch = 'codex/001-contract'
+
+    def test_fetch_new_tip_once_then_verify_even_on_same_commit(self):
+        old = self.git('rev-parse', 'origin/develop')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                 '-c', 'commit.gpgsign=false', 'commit', '-qm', 'remote advance', '--allow-empty')
+        latest = self.git('rev-parse', 'HEAD')
+        self.git('push', '-q', str(self.remote), 'HEAD:develop')
+        self.git('switch', '-q', '--detach', old.decode().strip())
+        self.assertEqual(self.git('rev-parse', 'origin/develop'), old)
+        with self.assertRaisesRegex(flow.FlowError, 'prepare-branches'):
+            flow.validate(self.f, True)
+        info = flow.prepare_branches(self.f)
+        self.assertEqual(info['fixture']['commit'], latest.decode().strip())
+        self.assertEqual(self.git('rev-parse', 'HEAD'), latest)
+        self.assertEqual(self.git('branch', '--show-current').decode().strip(), self.branch)
+        self.assertEqual(self.git('for-each-ref', '--format=%(upstream)', 'refs/heads/'+self.branch).strip(), b'')
+        self.file.write_text('pending')
+        self.remote.rename(self.root/'offline.git')
+        self.assertEqual(flow.prepare_branches(self.f), info)
+        self.assertEqual(self.file.read_text(), 'pending')
+        flow.validate(self.f, True)
+        self.git('switch', '-q', self.original.decode().strip())
+        self.assertEqual(self.git('rev-parse', 'HEAD'), latest)
+        with self.assertRaisesRegex(flow.FlowError, '切回需求分支'):
+            flow.validate(self.f, True)
+
+    def test_missing_remote_ref_does_not_use_stale_cache_or_default_branch(self):
+        self.git('push', '-q', str(self.remote), 'HEAD:main', ':develop')
+        self.git('rev-parse', '--verify', 'origin/develop')
+        with self.assertRaisesRegex(flow.FlowError, '无法拉取 origin/develop'):
+            flow.prepare_branches(self.f)
+        self.assertEqual(self.git('branch', '--show-current'), self.original)
+        config = self.root/'.specify/flow.local.yml'
+        with config.open('a') as stream:
+            stream.write('branch_bases:\n  fixture: main\n')
+        self.assertEqual(flow.prepare_branches(self.f)['fixture']['base'], 'origin/main')
+
+    def test_dirty_tree_and_unverified_existing_branch_block_preparation(self):
+        self.file.write_text('pending')
+        with self.assertRaisesRegex(flow.FlowError, '工作区有改动'):
+            flow.prepare_branches(self.f)
+        self.assertEqual(self.file.read_text(), 'pending')
+        self.file.write_text('value = 1\n')
+        self.git('branch', self.branch)
+        with self.assertRaisesRegex(flow.FlowError, '同名分支'):
+            flow.prepare_branches(self.f)
+        self.assertEqual(self.git('branch', '--show-current'), self.original)
+
+    def test_no_switch_before_approval_or_when_another_repo_fails(self):
+        self.edit_meta('plan.md', changed=True)
+        with self.assertRaisesRegex(flow.FlowError, '执行计划未确认'):
+            flow.prepare_branches(self.f)
+        second = self.root/'second'
+        self.git('init', '-q', str(second))
+        with self.assertRaisesRegex(flow.FlowError, '无法拉取'):
+            flow.branches.ensure(self.f, {'a': self.repo, 'b': second}, {}, save=flow.put)
+        self.assertEqual(self.git('branch', '--show-current'), self.original)
+        self.assertFalse((self.f/'evidence/branches.json').exists())
+
+    def test_no_dispatch_or_completion_without_preparation(self):
+        args = Args(feature=self.feature_arg, task='T001')
+        with patch.dict(os.environ, CODEX_THREAD_ID='owner'), patch.object(flow, 'alive_group', return_value=False):
+            for operation in (flow.start_direct, flow.execute, flow.completed):
+                with self.subTest(operation=operation), self.assertRaisesRegex(flow.FlowError, 'prepare-branches'):
+                    operation(args)
+        self.assertEqual(flow.records(self.f), [])
+
+    def test_mixed_bases_and_loss_of_ancestry(self):
+        second = self.root/'second'
+        self.git('push', '-q', str(self.remote), 'HEAD:main')
+        self.git('clone', '-q', '-b', 'main', str(self.remote), str(second))
+        targets = {'app': self.repo, 'other': second}
+        bases = {'other': 'main'}
+        info = flow.branches.ensure(self.f, targets, bases, save=flow.put)
+        self.assertEqual(info['app']['base'], 'origin/develop')
+        self.assertEqual(info['other']['base'], 'origin/main')
+        self.assertEqual(flow.branches.ensure(self.f, targets, bases), info)
+        self.git('switch', '-q', '--orphan', 'unrelated')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid',
+                 '-c', 'commit.gpgsign=false', 'commit', '-qm', 'unrelated', '--allow-empty')
+        self.git('branch', '-f', self.branch, 'HEAD')
+        self.git('switch', '-q', self.branch)
+        with self.assertRaisesRegex(flow.FlowError, '不包含已记录的基线'):
+            flow.branches.ensure(self.f, targets, bases)

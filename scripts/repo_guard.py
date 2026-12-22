@@ -14,7 +14,7 @@ ALLOWED = {
     'docs/configuration.md', 'docs/operations.md', 'docs/publishing.md', 'docs/workflow.md',
     '.githooks/pre-commit', '.githooks/pre-push',
     '.github/workflows/framework-checks.yml',
-    'scripts/flow.py', 'scripts/delivery.py', 'scripts/notify.py', 'scripts/repo_guard.py', 'scripts/extension_hooks.py',
+    'scripts/branches.py', 'scripts/flow.py', 'scripts/delivery.py', 'scripts/notify.py', 'scripts/repo_guard.py', 'scripts/extension_hooks.py',
     'tests/test_flow.py', 'tests/test_execution.py', 'tests/test_notify.py', 'tests/test_repo_guard.py', 'tests/test_extension_hooks.py',
     '.specify/.gitignore', '.specify/init-options.json', '.specify/integration.json',
     '.specify/integrations/codex.manifest.json', '.specify/integrations/speckit.manifest.json',

@@ -3,3 +3,6 @@
 provider: null
 repositories:
   app: /absolute/path/to/your-project
+# Defaults to origin/develop. Only list confirmed exceptions, without "origin/".
+# branch_bases:
+#   app: main

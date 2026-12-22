@@ -5,6 +5,7 @@ import argparse, contextlib, datetime as dt, fcntl, hashlib, json, os, re
 import shlex, shutil, signal, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 import yaml
+import branches
 import notify
 import delivery
 from delivery import FlowError, require
@@ -60,6 +61,22 @@ def tasks(f):
             try: fields[key]=json.loads(fields[key])
             except ValueError: raise FlowError(m[2]+' '+key+' 必须是 JSON 数组')
             require(isinstance(fields[key],list) and all(isinstance(x,str) for x in fields[key]),m[2]+' '+key+' 必须是字符串数组')
+        if '验证范围' in fields:
+            try:
+                scopes = json.loads(fields['验证范围'])
+            except ValueError as exc:
+                raise FlowError(m[2]+' 验证范围必须是 JSON 对象') from exc
+            require(isinstance(scopes, dict) and set(scopes) == set(fields['验证命令'])
+                    and all(command.strip() for command in scopes),
+                    m[2]+' 验证范围必须逐条对应验证命令')
+            for coverage in scopes.values():
+                require(isinstance(coverage, dict) and coverage and all(
+                    isinstance(paths, list) and paths and all(
+                        isinstance(path, str) and path.strip() and path == path.strip()
+                        and not Path(path).is_absolute() and '..' not in Path(path).parts
+                        for path in paths)
+                    for paths in coverage.values()), m[2]+' 验证范围需要仓库别名及非空相对路径数组')
+            fields['验证范围'] = scopes
         require(fields['状态'] in STATUSES, m[2]+' 状态无效')
         require(fields['独立检查'] in ('是','否'),m[2]+' 独立检查必须是 是/否')
         require(bool(fields['范围']),m[2]+' 需要明确相关文件/目录范围')
@@ -142,9 +159,36 @@ def validate_spec(spec, repos):
     if ui['needed']:
         require(all(ui.get(key) for key in ('file', 'page', 'node')), 'UI 需要 MasterGo file/page/node 定位信息')
 
+def require_approvals(spec, plan, sv, pv):
+    require(spec.get('review_approval',{}).get('version')==sv,'评审未确认或内容已变化')
+    require(plan.get('plan_approval',{}).get('version')==pv,'执行计划未确认或范围已变化')
+
+def feature_repos(f):
+    return branches.workspace(f, configured_repos())
+
+def feature_branches(f, spec, ts, repos, *, prepare=False, worktree=False):
+    if 'delivery' not in spec:
+        require(not prepare, '旧版需求不自动切换分支')
+        return {}
+    config = yaml.safe_load((ROOT/'.specify/flow.local.yml').read_text())
+    targets = {t['仓库']: repos[t['仓库']] for t in ts.values()}
+    require(ROOT not in targets.values(), '不能在需求中心创建业务分支')
+    use_worktree = bool(worktree or config.get('worktree'))
+    return branches.ensure(f, targets, config.get('branch_bases', {}), save=put if prepare else None, worktree=use_worktree)
+
+def prepare_branches(f, *, worktree=False):
+    with locked():
+        spec, plan, ts, _, sv, pv = validate(f)
+        require_approvals(spec, plan, sv, pv)
+        require(not spec.get('pending_decisions') and not plan.get('pending_decisions'), '需求或计划仍待确认')
+        require(not any(d.get('outcome') == 'pending' for other in (ROOT/'specs').iterdir()
+                        if other.is_dir() for d in records(other)), '存在未结束批次，先核对执行与恢复')
+        return feature_branches(f, spec, ts, configured_repos(), prepare=True, worktree=worktree)
+
 def validate(f, execution=False):
-    spec,_=document(f/'spec.md');plan,_=document(f/'plan.md');ts=tasks(f);repos=configured_repos()
-    validate_spec(spec, repos)
+    spec,_=document(f/'spec.md');plan,_=document(f/'plan.md');ts=tasks(f);configured=configured_repos()
+    validate_spec(spec, configured)
+    repos = branches.workspace(f, configured)
     api = plan.get('api')
     require(isinstance(api, dict) and api.get('confirmed') is True and isinstance(api.get('needed'), bool),
             '实施前需确认 mock/真实接口情况')
@@ -161,15 +205,24 @@ def validate(f, execution=False):
         require('联调' in kinds,'涉及接口的需求需要明确联调任务')
         if api['mock']:require('mock清理' in kinds,'mock 需求需要临时 mock 清理任务')
     delivery.validate(spec, plan, ts)
+    scoped = plan.get('scoped_verification', False)
+    require(type(scoped) is bool, 'scoped_verification 必须是布尔值')
     for t in ts.values():
         require(t['仓库'] in spec['repositories'],t['id']+' 仓库不在本需求范围')
         require(repos[t['仓库']].is_dir(),'目标仓库不存在')
         require(t['验证命令'],t['id']+' 缺少实际验证命令')
+        require(not scoped or '验证范围' in t, t['id']+' 缺少逐命令验证范围')
         fingerprint(repos[t['仓库']],t['范围'])
+        for coverage in t.get('验证范围', {}).values():
+            require(coverage.keys() <= set(spec['repositories']), t['id']+' 验证范围的仓库不在本需求范围')
+            for name, paths in coverage.items():
+                fingerprint(repos[name], paths)
+        if '任务上下文' in t:
+            require(delivery.specific(t['任务上下文']), t['id']+' 需要具体的任务上下文')
     sv,pv=versions(f)
     if execution:
-        require(spec.get('review_approval',{}).get('version')==sv,'评审未确认或内容已变化')
-        require(plan.get('plan_approval',{}).get('version')==pv,'执行计划未确认或范围已变化')
+        require_approvals(spec, plan, sv, pv)
+        feature_branches(f, spec, ts, configured)
     return spec,plan,ts,repos,sv,pv
 
 def file_hash(p):
@@ -201,8 +254,26 @@ def fingerprint(repo, scopes):
     return digest(json.dumps(scope_files(repo, scopes),sort_keys=True))
 
 def feature_context(f):
-    repos=configured_repos();sv,pv=versions(f)
+    repos=feature_repos(f);sv,pv=versions(f)
     return digest(sv+pv+json.dumps({t['id']:fingerprint(repos[t['仓库']],t['范围']) for t in tasks(f).values()},sort_keys=True))
+
+def test_contexts(f, task, command=None):
+    """Only approved command inputs can make a test result reusable."""
+    if '验证范围' not in task:
+        return None
+    repos = feature_repos(f)
+    _, pv = versions(f)
+    plan, _ = document(f/'plan.md')
+    api = plan.get('api', {})
+    scopes = task['验证范围']
+    commands = scopes if command is None else (command,)
+    return {
+        cmd: digest(json.dumps({
+            'plan': pv, 'api': api, 'task': task['id'], 'command': cmd,
+            'inputs': {name: [str(repos[name]), fingerprint(repos[name], paths)]
+                       for name, paths in scopes[cmd].items()},
+        }, sort_keys=True)) for cmd in commands
+    }
 
 def git_snapshot(repo):
     def git(*args):return subprocess.run(['git','-C',str(repo),*args],capture_output=True,timeout=15)
@@ -237,7 +308,10 @@ def changed_outside(before,after,scopes):
 
 def context_version(f,repo,t):
     sv,pv=versions(f);plan,_=document(f/'plan.md')
-    return digest(sv+pv+fingerprint(repo,t['范围'])+json.dumps(plan.get('api',{}),sort_keys=True))
+    version = sv+pv+fingerprint(repo,t['范围'])+json.dumps(plan.get('api',{}),sort_keys=True)
+    if '验证范围' in t:
+        version += json.dumps(test_contexts(f, t), sort_keys=True)
+    return digest(version)
 
 def records(f):
     result=[]
@@ -454,7 +528,8 @@ def select_model(args):
     require(args.effort is None or isinstance(args.effort, str) and args.effort.strip(), '推理档位不能为空')
     f = feature(args.feature)
     with locked():
-        _, _, ts, _, _, pv = validate(f, True)
+        spec, plan, ts, _, sv, pv = validate(f)
+        require_approvals(spec, plan, sv, pv)
         require(not any(d.get('outcome') == 'pending' for d in records(f)), '存在未结束批次，先核对执行与恢复，不能更改模型选择')
         targets = {args.task: [args.phase]}
         for value in getattr(args, 'also', []):
@@ -551,6 +626,12 @@ def dispatch_context(f, task, phase, repo, plan, pv, history):
     if phase == 'test':
         return {}
     context = {}
+    if task['依赖']:
+        definitions = tasks(f)
+        context['prerequisites'] = {
+            key: {'title': definitions[key]['title'], 'evidence': definitions[key]['证据'][-1:]}
+            for key in task['依赖']
+        }
     prior = next((row for row in reversed(history)
                   if row['task_id'] == task['id'] and row['phase'] == 'implement'), None)
     if prior:
@@ -562,6 +643,12 @@ def dispatch_context(f, task, phase, repo, plan, pv, history):
     if phase == 'review':
         files = scope_files(repo, task['范围'])
         base = digest(pv + str(repo) + json.dumps(plan['api'], sort_keys=True))
+        if '验证范围' in task:
+            repos = feature_repos(f)
+            for coverage in task['验证范围'].values():
+                for name, paths in coverage.items():
+                    files.update({f'{name}:{path}' if repos[name] != repo else path: checksum
+                                  for path, checksum in scope_files(repos[name], paths).items()})
         context.update(review_files=files, review_base=base,
                        review_scope=delivery.review_scope(task, history, files, base))
     return context
@@ -571,9 +658,11 @@ def phase_prompt(f,t,phase,problem,context=None):
         return ''
     model_policy='模型由使用方指定；需要指定或更换模型、推理档位或执行入口时先报告并等待使用方决定，不自行选择或替换。'
     model_policy += delivery.prompt(t, context or {}, phase)
+    sources = (f'需求目录 {f}。仅按需定位 spec.md、plan.md、tasks.md 中与当前任务相关的条款、'
+               '契约和已完成前置任务。读取目标仓库就近规则和受影响的调用方。')
     if phase=='review':
         return model_policy + (
-            f'独立代码检查，只读代码。读取 {f}/spec.md、plan.md、tasks.md 和本目录 AGENTS.md。'
+            '独立代码检查，只读代码。' + sources +
             f'只检查 {t["id"]}：{t["title"]}，相关范围 {json.dumps(t["范围"], ensure_ascii=False)}。'
             '检查需求符合性、缺陷、回归及测试覆盖。不得修改任何文件。'
             f'按 {ROOT / "AGENTS.md"} 中的独立检查规则验证关键结论，在 summary 记录验证结果。'
@@ -582,9 +671,10 @@ def phase_prompt(f,t,phase,problem,context=None):
             '无问题则为空数组。阻塞问题存在时 approved=false。'
         )
     return model_policy + (
-        f'读取 {ROOT}/.agents/skills/speckit-implement/SKILL.md 和 {ROOT}/docs/workflow.md 的单任务执行规则，'
-        f'读取当前代码目录 AGENTS.md、命中的仓库规则和 {f}/spec.md、plan.md、tasks.md。'
+        f'按 {ROOT}/docs/workflow.md 的单任务执行规则工作。' + sources +
         f'只实施 {t["id"]}，范围 {json.dumps(t["范围"],ensure_ascii=False)}，问题 {problem}。'
+        '同一责任人理解任务、实施、自测并修复。默认不再启动子 Agent；需要协助或独立检查时交主负责人安排。'
+        '只执行变更及其影响范围的验证，报告实际结果、未覆盖项和已有证据。'
         '不勾选任务、不改需求中心、不增加无关配置、不提交或推送。验收含糊时停止并报告。'
         f'验证命令 {json.dumps(t["验证命令"],ensure_ascii=False)}。'
         '最后只输出 JSON 对象，status 为 delivered（已交付）、blocked（受阻）、waiting（等待决定或资料）'
@@ -640,8 +730,11 @@ def attempt_record(f, args, task, repo, sv, pv, problem, prev, channel, selectio
 
 
 def protected_files(f):
+    names = ['spec.md', 'plan.md', 'tasks.md']
+    if (f/'evidence/branches.json').exists():
+        names.append('evidence/branches.json')
     return {name:file_hash(f/name) if (f/name).is_file() else None
-            for name in ('spec.md','plan.md','tasks.md')}
+            for name in names}
 
 
 def attempt_path(f, attempt):
@@ -677,7 +770,7 @@ def boot_identity():
 
 
 def other_repositories(f, repo):
-    configured = configured_repos()
+    configured = feature_repos(f)
     spec, _ = document(f/'spec.md')
     return {name: digest(json.dumps(git_snapshot(configured[name]), sort_keys=True))
             for name in spec['repositories'] if configured[name] != repo}
@@ -795,6 +888,8 @@ def execute(args):
             old=read(inputs_file)['inputs'];require(old['feature']==str(f.relative_to(ROOT)) and old['task_id']==t['id'] and old['problem_id']==problem and old['phase']==args.phase,'resume 不允许换需求、任务、问题或阶段')
             require(old.get('plan_version')==pv,'原生输入计划已变化，应核对后新建接续 run')
             require(old.get('code_dir')==str(repo),'原生 run 绑定了其他代码目录，不能挪用测试证据')
+            if args.phase == 'test' and '验证范围' in t:
+                require(old.get('test_command') == args.command, '接续不得更换测试命令')
             state=read(inputs_file.parent/'state.json');require(state['status'] in ('paused','failed'),'仅 paused/failed 可原生 resume；running 使用 settle 后新建接续')
         model=None;effort=None;catalog=None;selection=None
         if args.phase!='test':
@@ -840,6 +935,8 @@ def execute(args):
         record.update(context, resume_run=args.resume, model=model, reasoning_effort=effort,
                       model_reason=args.why, catalog=catalog, command=args.command if args.phase=='test' else None,
                       pgid=None)
+        if args.phase == 'test' and '验证范围' in t:
+            record['test_context'] = test_contexts(f, t, args.command)[args.command]
         put(e/'result.json',record)
         update_task(f,t['id'],状态='测试中' if args.phase in ('test','review') else '开发中',下一步=args.phase+' 执行中',阻塞='无',最近执行=attempt)
         native_inputs={'feature':str(f.relative_to(ROOT)),'task_id':t['id'],'problem_id':problem,'phase':args.phase,'attempt_id':attempt,'plan_version':pv,'spec_version':sv,'code_dir':str(repo),'selected_model':model or '', 'model_reason':args.why or '', 'test_command':args.command or '', 'prompt':phase_prompt(f,t,args.phase,problem,context), 'previous_run_id':(prev or {}).get('run_id','') or ''}
@@ -897,6 +994,7 @@ def execute(args):
             require(git_before['head']==record['git_after']['head'],'执行者改变了 Git HEAD，需核对')
             untouched=protected_files(f)==protected and versions(f)==(sv,pv)
             require(untouched,'执行者修改了需求中心文档，必须核对，不能自动完成')
+            feature_branches(f, document(f/'spec.md')[0], tasks(f), configured_repos())
             passed=response_received
             record.update(outcome='passed' if passed else 'failed',native_status=native.get('status'),summary=response_text[-24000:],error=None if passed else native.get('error','原生步骤未成功'))
             if args.phase == 'implement' and passed:
@@ -918,6 +1016,13 @@ def execute(args):
                 except (OSError,ValueError):pass
             if len(candidates)==1:record['run_id']=candidates[0]
         record.update(finished_at=now(),after_context=context_version(f,repo,t),after_feature_context=feature_context(f))
+        if 'test_context' in record:
+            record['after_test_context'] = test_contexts(f, t, args.command)[args.command]
+            if (record['outcome'] == 'passed'
+                    and (record['test_context'] != record['after_test_context']
+                         or record['feature_context'] != record['after_feature_context']
+                         or record['git_before'] != record.get('git_after'))):
+                record.update(outcome='unknown', error='测试期间代码或验证输入发生变化，核对后重新验证')
         if args.phase != 'test':
             record['model_observation'] = model_observation(diagnostic,
                 response_received=response_received, stage=observation_stage,
@@ -959,8 +1064,8 @@ def approval(args):
         write_document(p,meta,body)
     return {'node':args.node,'version':sv if args.node=='review' else pv}
 
-def verify_task(t, history, version, feature_version=None):
-    state = delivery.verification(t, history, version, feature_version)
+def verify_task(t, history, version, feature_version=None, *, test_versions=None):
+    state = delivery.verification(t, history, version, feature_version, test_versions=test_versions)
     require(state['delivery_status'] in (None, 'delivered'), t['id']+' 最近实施未交付，先核对并接续实施')
     require(state['tests_current'], t['id']+' 缺少当前版本测试通过结果 '+str(state['missing_commands']))
     require(state['aggregate_current'] is not False, '总体验证没有覆盖当前全部任务代码版本')
@@ -979,7 +1084,7 @@ def completed(args):
             require(t['状态'] != '等待用户', '任务等待用户决定；记录回复并更新状态后再完成')
             require(all(ts[x]['checked'] for x in t['依赖']),'依赖尚未完成')
             current=context_version(f,repo,t)
-            verify_task(t,history,current)
+            verify_task(t,history,current,test_versions=test_contexts(f, t))
             changes = {}
             if '风险' in t:
                 require(delivery.specific(getattr(args, 'acceptance', None)) and
@@ -995,7 +1100,7 @@ def completed(args):
         fc=feature_context(f)
         for t in ts.values():
             current=context_version(f,repos[t['仓库']],t)
-            verify_task(t,history,current,fc)
+            verify_task(t,history,current,fc,test_versions=test_contexts(f, t))
             if '风险' in t:
                 proof = json.loads(t.get('验收记录','{}'))
                 require(isinstance(proof,dict) and proof.get('version') == current and
@@ -1116,6 +1221,7 @@ def notify_attention(args):
 def main():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='action',required=True)
     v=sub.add_parser('check');v.add_argument('feature');v.add_argument('--execution',action='store_true')
+    pb=sub.add_parser('prepare-branches', help='从最新远端基线创建并核对本地需求分支');pb.add_argument('feature');pb.add_argument('--worktree',action='store_true',help='在独立 git worktree 中创建需求分支，避免影响主目录')
     sub.add_parser('models')
     a=sub.add_parser('model-report', help='只读汇总执行通道与模型的调用观测')
     a.add_argument('--since', help='包含此带时区 ISO 时间之后的观测')
@@ -1158,12 +1264,14 @@ def main():
     if args.action=='models':
         items,meta=discover();result={**meta,'models':[{k:m.get(k) for k in ('slug','display_name','visibility','supported_reasoning_levels','input_modalities')} for m in items if m.get('visibility')=='list']}
     elif args.action=='model-report':result=model_report(args)
+    elif args.action=='prepare-branches':result=prepare_branches(feature(args.feature), worktree=args.worktree)
     elif args.action=='check':
         f=feature(args.feature);s,pl,ts,r,sv,pv=validate(f,args.execution);result={'feature':args.feature,'tasks':{k:{x:v[x] for x in ('title','状态','下一步','阻塞')} for k,v in ts.items()},'spec_version':sv,'plan_version':pv}
         history = records(f)
         fc = feature_context(f)
         for key, t in ts.items():
-            state = delivery.verification(t, history, context_version(f, r[t['仓库']], t), fc)
+            state = delivery.verification(t, history, context_version(f, r[t['仓库']], t), fc,
+                                          test_versions=test_contexts(f, t))
             result['tasks'][key].update(风险=t.get('风险','旧版'), 独立检查=t['独立检查'],
                                         verification=state, lessons=delivery.lessons(ROOT,f,t))
     elif args.action=='approve':result=approval(args)

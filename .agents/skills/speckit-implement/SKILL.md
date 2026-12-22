@@ -1,6 +1,6 @@
 ---
 name: "speckit-implement"
-description: "Execute the implementation plan by processing and executing all tasks defined in tasks.md"
+description: "Implement an assigned Spec Kit task and verify its affected behavior, or execute a standalone Spec Kit plan."
 compatibility: "Requires spec-kit project structure with .specify/ directory"
 metadata:
   author: "github-spec-kit"
@@ -15,6 +15,16 @@ $ARGUMENTS
 ```
 
 You **MUST** consider the user input before proceeding (if not empty).
+
+## Managed task
+
+For a task assigned by this project's flow, follow the single-task execution
+rules in `docs/workflow.md`. Use the dispatch context and read only related
+requirements, design, contracts, callers and prerequisite evidence. The assigned
+agent implements, tests and fixes the task, then returns the result and evidence
+to the lead. Use targeted checks and refer any delegation to the lead.
+The lead records completion. The standalone plan steps below apply outside
+managed task execution.
 
 ## Pre-Execution Checks
 

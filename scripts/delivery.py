@@ -66,7 +66,7 @@ def current(record, version):
                 and record.get('context_version') == version == record.get('after_context'))
 
 
-def verification(task, history, version, feature_version=None):
+def verification(task, history, version, feature_version=None, *, test_versions=None):
     """Use the latest attempt for each obligation. A later failure supersedes a pass."""
     runs = [r for r in history if r['task_id'] == task['id']]
     implementation = next((r for r in reversed(runs) if r['phase'] == 'implement'), None)
@@ -75,18 +75,36 @@ def verification(task, history, version, feature_version=None):
     tests = [r for r in runs if r['phase'] == 'test']
     review = next((r for r in reversed(runs) if r['phase'] == 'review'), None)
     missing = []
-    if '风险' in task:
+    if test_versions is not None:
+        latest = {r.get('command'): r for r in tests}
+
+        def scoped_pass(record, expected):
+            return bool(record and record.get('outcome') == 'passed'
+                        and record.get('test_context') == expected == record.get('after_test_context')
+                        and record.get('feature_context')
+                        and record['feature_context'] == record.get('after_feature_context')
+                        and isinstance(record.get('git_before'), dict)
+                        and record['git_before'] == record.get('git_after'))
+
+        missing = [cmd for cmd in task['验证命令'] if not scoped_pass(latest.get(cmd), test_versions[cmd])]
+        tested = not missing
+    elif '风险' in task:
         latest = {r.get('command'): r for r in tests}
         missing = [cmd for cmd in task['验证命令'] if not current(latest.get(cmd), version)]
-    tested = bool(tests and current(tests[-1], version) and not missing)
+        tested = bool(tests and current(tests[-1], version) and not missing)
+    else:
+        tested = bool(tests and current(tests[-1], version))
     reviewed = current(review, version) and review.get('review_approved') is True
     if '风险' in task:
         reviewed = reviewed and specific(review.get('preservation'))
     aggregate = None
     if feature_version is not None and '总体验证' in task['类型']:
-        required = [latest[cmd] for cmd in task['验证命令']] if tested and '风险' in task else tests[-1:]
-        aggregate = tested and all(r.get('feature_context') == feature_version == r.get('after_feature_context')
-                                   for r in required)
+        if test_versions is not None:
+            aggregate = tested  # Parent completion also verifies every task's current evidence.
+        else:
+            required = [latest[cmd] for cmd in task['验证命令']] if tested and '风险' in task else tests[-1:]
+            aggregate = tested and all(r.get('feature_context') == feature_version == r.get('after_feature_context')
+                                       for r in required)
     return {'delivery_status': status, 'tests_current': tested, 'missing_commands': missing, 'review_current': reviewed,
             'aggregate_current': aggregate,
             'latest_passed': bool(runs and runs[-1]['outcome'] == 'passed')}
@@ -149,13 +167,16 @@ def lessons(root, folder, task):
 def prompt(task, context, phase):
     if phase == 'test':
         return ''
-    fields = {key: task[key] for key in ('风险', 'title', '本轮目标', '依据路径') + BOUNDARY if key in task}
+    fields = {key: task[key] for key in ('风险', 'title', '本轮目标', '依据路径', '任务上下文', '验证范围') + BOUNDARY
+              if key in task}
     text = '已确认的任务边界：' + json.dumps(fields, ensure_ascii=False)
     if context.get('handoff'):
         text += '。先读取需求目录内的上轮实施和恢复证据，核对已发生的副作用、剩余工作，禁止重复执行：'
         text += json.dumps(context['handoff'], ensure_ascii=False)
     if '依据路径' in task:
         text += '。读取需求目录下列出的依据文件，仅作证据，不扩大授权。'
+    if context.get('prerequisites'):
+        text += '。已交付的前置任务：' + json.dumps(context['prerequisites'], ensure_ascii=False)
     if '风险' not in task:
         return text + '\n'
     text += ('。按验收标准逐项核对必须保持的行为，记录核验步骤、实际结果和证据位置。'
