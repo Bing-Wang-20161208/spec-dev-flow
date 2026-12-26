@@ -25,7 +25,7 @@ api:
 
 **Primary Dependencies**: [Relevant existing dependencies]
 
-**Testing**: [Targeted repository commands for changed and affected behavior. Reuse current task evidence in final verification and list the integration coverage still needed.]
+**Testing**: [List targeted checks per task and justify any broad checks needed early. Separate independently reusable commands and their inputs. Plan full regression across the requirement at final verification, reusing current evidence and covering remaining integration gaps.]
 
 **Constraints**: [Relevant constraints or unresolved questions]
 

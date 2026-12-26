@@ -770,12 +770,95 @@ class DeliveryTests(FlowFixture):
                 prompt = flow.phase_prompt(self.f, task, phase, 'T001', context)
                 self.assertIn('按验收标准逐项核对必须保持的行为', prompt)
                 self.assertIn('记录核验步骤、实际结果和证据位置', prompt)
-        for changes in ({'风险':'严格'},{'类型':['总体验证']}):
+        for changes in ({'风险':'轻量'},{'类型':['总体验证']}):
             self.assertEqual(flow.dispatch_context(self.f,{**task,**changes},'review',
                              self.repo,plan,pv,history)['review_scope']['mode'],'full')
         plan['api']['base_url']='changed'
         self.assertEqual(flow.dispatch_context(self.f,task,'review',self.repo,plan,pv,
                          history)['review_scope']['mode'],'full')
+
+    def test_strict_repair_rechecks_blockers_without_reusing_approval(self):
+        self.setup_delivery('严格', independent=True, kinds=['研发'])
+        verdict = dict(approved=False, coverage_complete=True, summary='checked all entries',
+                       preservation='verified previous target', findings=[
+                           dict(severity='high', blocking=True, message='incorrect target')])
+        first = self.run_fake_test(phase='review', last_message=json.dumps(verdict))
+        self.assertEqual(first['review_scope']['mode'], 'full')
+        self.assertEqual(first['outcome'], 'failed')
+        self.assertFalse(first['review_approved'])
+        (self.repo/'src/one.py').write_text('value = 42')
+        self.run_fake_test()
+        with self.assertRaisesRegex(flow.FlowError, '独立检查'):
+            self.accepted()
+        second = self.run_fake_test(phase='review', last_message=json.dumps(
+            dict(verdict, approved=True, findings=[], summary='rechecked previous target')))
+        self.assertEqual(second['review_scope'], dict(mode='incremental', previous=first['attempt_id'],
+                         changed_files=['src/one.py'], previous_approved=False))
+        self.assertEqual(second['outcome'], 'passed')
+        self.accepted()
+
+    def test_only_complete_stable_reviews_can_guide_a_repair(self):
+        task = dict(self.task(kinds=['研发']), 风险='严格')
+        old = {'src/one.py':'old', 'src/two.py':'shared'}
+        new = dict(old, **{'src/one.py':'new'})
+        prior = self.evidence(phase='review', review_files=old, review_base='base')
+        verdict = dict(approved=False, coverage_complete=True, summary='checked both paths',
+                       preservation='checked target', findings=[
+                           dict(severity='high', blocking=True, message='wrong link')])
+        def scope(row, files=new, definition=task):
+            return flow.delivery.review_scope(definition, [row], files, 'base')['mode']
+        for changes in (dict(coverage_complete=False), dict(approved=True), dict(preservation=''),
+                        dict(findings=[]), dict(findings=[dict(severity='high', blocking=True)]),
+                        dict(findings=[dict(severity='invalid', blocking=True, message='bad')])):
+            with self.subTest(changes=changes):
+                row = dict(prior, summary=json.dumps(dict(verdict, **changes)))
+                flow.record_review(row, task, row['summary'])
+                self.assertEqual(scope(row), 'full')
+        truncated = dict(prior, summary='truncated')
+        flow.record_review(truncated, task, json.dumps(verdict))
+        self.assertEqual(scope(truncated), 'full')
+        legacy = dict(prior, summary=json.dumps({k:v for k,v in verdict.items() if k != 'coverage_complete'}))
+        flow.record_review(legacy, task, legacy['summary'])
+        self.assertEqual(scope(legacy), 'full')
+        row = dict(prior, summary=json.dumps(verdict))
+        flow.record_review(row, task, row['summary'])
+        self.assertEqual(scope(row), 'incremental')
+        for changes in (dict(outcome='unknown'), dict(after_context='different'),
+                        dict(review_base='different'), dict(review_files=None)):
+            self.assertEqual(scope(dict(row, **changes)), 'full')
+        for files in (old, {'src/one.py':'new'}, dict(new, extra='added'),
+                      dict(new, **{'src/two.py':'changed'}), dict(new, **{'src/one.py':'missing'})):
+            self.assertEqual(scope(row, files), 'full')
+        self.assertEqual(scope(row, definition=dict(task, 类型=['总体验证'])), 'full')
+        self.assertEqual(scope(row, definition=dict(task, 风险='标准')), 'incremental')
+        newer = dict(row, outcome='unknown')
+        self.assertEqual(flow.delivery.review_scope(task, [row, newer], new, 'base')['mode'], 'full')
+        self.assertFalse(flow.review_ok(dict(verdict, approved=True, findings=[], coverage_complete=False)))
+
+    def test_compact_handoff_and_incremental_prompt_keep_evidence_references(self):
+        self.setup_delivery('严格', independent=True, kinds=['研发'])
+        self.approve_all()
+        prior = self.evidence(phase='implement', summary=json.dumps(dict(
+            status='delivered', summary='verified target ' + 'x'*900 + 'tail marker')))
+        self.evidence(phase='review', review_approved=True, preservation='checked target',
+                      review_files={'src/one.py':'old'}, review_base='placeholder')
+        _,plan,ts,_,_,pv=flow.validate(self.f,True)
+        task = ts['T001']
+        history = flow.records(self.f)
+        context = flow.dispatch_context(self.f,task,'review',self.repo,plan,pv,history)
+        history[-1]['review_base'] = context['review_base']
+        context = flow.dispatch_context(self.f,task,'review',self.repo,plan,pv,history)
+        task['验证范围'] = {'check one': {'fixture': ['large/verification/dependency']}}
+        prompt = flow.phase_prompt(self.f,task,'review','T001',context)
+        for term in ('verified target', '已截断', prior['attempt_id'], '逐项验证阻塞问题',
+                     'coverage_complete', 'evidence/attempt-002/result.json', 'src/one.py'):
+            self.assertIn(term, prompt)
+        for term in ('tail marker', context['review_files']['src/one.py'], 'git_before', 'large/verification/dependency'):
+            self.assertNotIn(term, prompt)
+        implementation = flow.phase_prompt(self.f, task, 'implement', 'T001', context)
+        self.assertIn('主负责人统一执行', implementation)
+        self.assertNotIn('large/verification/dependency', implementation)
+        self.assertNotIn('python -m unittest', implementation)
 
     def test_batch_selection_all_or_none_and_heading(self):
         self.write_tasks(self.task(),self.task('T002'))

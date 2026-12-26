@@ -595,8 +595,9 @@ def parse_review(value):
     text=value.strip();fenced=re.fullmatch(r'```(?:json)?\s*(.*?)\s*```',text,re.S)
     return json.loads(fenced[1] if fenced else text)
 
-def review_ok(verdict):
-    if not isinstance(verdict,dict) or verdict.get('approved') is not True:return False
+def review_shape(verdict):
+    if not isinstance(verdict,dict) or not isinstance(verdict.get('approved'),bool):return False
+    if verdict.get('coverage_complete', True) is not True:return False
     if not isinstance(verdict.get('summary'),str) or not verdict['summary'].strip():return False
     findings=verdict.get('findings')
     if not isinstance(findings,list):return False
@@ -605,8 +606,12 @@ def review_ok(verdict):
         severity=finding.get('severity')
         if not isinstance(severity,str) or severity.lower() not in {'critical','high','medium','low','info','p0','p1','p2','p3'}:return False
         if 'blocking' in finding and not isinstance(finding['blocking'],bool):return False
-        if finding.get('blocking') is True or severity.lower() in {'critical','high','p0','p1'}:return False
     return True
+
+def review_ok(verdict):
+    return (review_shape(verdict) and verdict['approved']
+            and not any(f.get('blocking') or f['severity'].lower() in {'critical','high','p0','p1'}
+                        for f in verdict['findings']))
 
 def record_review(record, task, text):
     try:
@@ -614,9 +619,17 @@ def record_review(record, task, text):
     except ValueError:
         verdict = {}
     approved = review_ok(verdict)
-    if '风险' in task and approved:
+    if '风险' in task and review_shape(verdict):
         record['preservation'] = verdict.get('preservation')
-        approved = delivery.specific(record['preservation'])
+        preserved = delivery.specific(record['preservation'])
+        # A completed negative verdict can guide a repair. It never counts as a pass.
+        if (not verdict['approved'] and preserved and verdict.get('coverage_complete') is True
+                and any(f.get('blocking') is True for f in verdict['findings'])
+                and record.get('summary') == text
+                and all(isinstance(f.get('blocking'), bool) and isinstance(f.get('message'), str) and f['message'].strip()
+                        for f in verdict['findings'])):
+            record['reviewed_with_blockers'] = True
+        approved = approved and preserved
     record['review_approved'] = approved
     if not approved:
         record.update(outcome='failed', error='独立检查未批准或未返回有效结论')
@@ -636,7 +649,17 @@ def dispatch_context(f, task, phase, repo, plan, pv, history):
                   if row['task_id'] == task['id'] and row['phase'] == 'implement'), None)
     if prior:
         context['handoff'] = {'result': str(prior['_path'].relative_to(f)),
-                              'recovery': prior.get('recovery_evidence')}
+                              'recovery': prior.get('recovery_evidence'),
+                              'outcome': prior['outcome']}
+        summary = prior.get('summary')
+        if isinstance(summary, str):
+            try:
+                report = parse_review(summary)
+                if isinstance(report, dict) and isinstance(report.get('summary'), str):
+                    summary = report['summary']
+            except ValueError:
+                pass  # Direct executors can supply plain text.
+            context['handoff']['summary'] = summary[:600] + ('…（已截断，按需补读）' if len(summary) > 600 else '')
     if '风险' not in task:
         return context
     context['lessons'] = delivery.lessons(ROOT, f, task)
@@ -661,22 +684,24 @@ def phase_prompt(f,t,phase,problem,context=None):
     sources = (f'需求目录 {f}。仅按需定位 spec.md、plan.md、tasks.md 中与当前任务相关的条款、'
                '契约和已完成前置任务。读取目标仓库就近规则和受影响的调用方。')
     if phase=='review':
+        extra = '、preservation(string)、coverage_complete(boolean)' if '风险' in t else ''
         return model_policy + (
             '独立代码检查，只读代码。' + sources +
             f'只检查 {t["id"]}：{t["title"]}，相关范围 {json.dumps(t["范围"], ensure_ascii=False)}。'
-            '检查需求符合性、缺陷、回归及测试覆盖。不得修改任何文件。'
+            '检查需求符合性、缺陷、回归及测试覆盖。按需核对任务验证范围，复用当前有效测试证据，'
+            '仅对缺口或反例定向核验。不得修改任何文件。'
             f'按 {ROOT / "AGENTS.md"} 中的独立检查规则验证关键结论，在 summary 记录验证结果。'
-            '最后只输出 JSON 对象，字段 approved(boolean)、findings(array)、summary(string)。'
+            f'最后只输出 JSON 对象，字段 approved(boolean)、findings(array)、summary(string){extra}。'
             'findings 每项必须是对象，含 severity(critical/high/medium/low/info)、blocking(boolean)、message(string)，'
             '无问题则为空数组。阻塞问题存在时 approved=false。'
         )
     return model_policy + (
         f'按 {ROOT}/docs/workflow.md 的单任务执行规则工作。' + sources +
-        f'只实施 {t["id"]}，范围 {json.dumps(t["范围"],ensure_ascii=False)}，问题 {problem}。'
+        f'只实施 {t["id"]}：{t["title"]}，范围 {json.dumps(t["范围"],ensure_ascii=False)}，问题 {problem}。'
         '同一责任人理解任务、实施、自测并修复。默认不再启动子 Agent；需要协助或独立检查时交主负责人安排。'
         '只执行变更及其影响范围的验证，报告实际结果、未覆盖项和已有证据。'
         '不勾选任务、不改需求中心、不增加无关配置、不提交或推送。验收含糊时停止并报告。'
-        f'验证命令 {json.dumps(t["验证命令"],ensure_ascii=False)}。'
+        '自测优先验证具体行为。主负责人统一执行已确认的验证命令，避免双方重复跑同一套构建和测试。'
         '最后只输出 JSON 对象，status 为 delivered（已交付）、blocked（受阻）、waiting（等待决定或资料）'
         '或 unknown（结果未知），summary 为具体变更、验证、未解决问题及下一步的字符串。暂停不得报 delivered。'
     )

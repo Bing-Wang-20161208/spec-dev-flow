@@ -113,19 +113,30 @@ def verification(task, history, version, feature_version=None, *, test_versions=
 def review_scope(task, history, files, base):
     """A changed file list is a hint for a new review, never an approval."""
     full = {'mode': 'full'}
-    if task.get('风险') != '标准' or '总体验证' in task['类型']:
+    if task.get('风险') not in ('标准', '严格') or '总体验证' in task['类型']:
         return full
     prior = next((r for r in reversed(history)
                   if r['task_id'] == task['id'] and r['phase'] == 'review'), None)
-    if not (prior and prior.get('review_base') == base and prior.get('review_approved') is True
+    if not (prior and base and prior.get('review_base') == base and prior.get('attempt_id')
             and specific(prior.get('preservation')) and isinstance(prior.get('review_files'), dict)
-            and prior.get('context_version') and current(prior, prior['context_version'])):
+            and prior.get('context_version') and prior['context_version'] == prior.get('after_context')):
+        return full
+    approved = prior.get('review_approved') is True and prior.get('outcome') == 'passed'
+    rejected = (prior.get('review_approved') is False and prior.get('outcome') == 'failed'
+                and prior.get('reviewed_with_blockers') is True)
+    if not (approved or rejected):
         return full
     old = prior['review_files']
-    changed = sorted(k for k in files.keys() | old.keys() if files.get(k) != old.get(k))
-    if not changed:
+    # New/deleted files and changes to dependencies outside the task need a fresh assessment.
+    if files.keys() != old.keys():
         return full
-    return {'mode': 'incremental', 'previous': prior['attempt_id'], 'changed_files': changed}
+    changed = sorted(k for k in files if files[k] != old[k])
+    if not changed or any('missing' in (old[k], files[k]) or ':' in k or
+                          not any(Path(k).is_relative_to(root) for root in task['范围'])
+                          for k in changed):
+        return full
+    return {'mode': 'incremental', 'previous': prior['attempt_id'], 'changed_files': changed,
+            'previous_approved': approved}
 
 
 def local_proof(folder, relative):
@@ -167,11 +178,14 @@ def lessons(root, folder, task):
 def prompt(task, context, phase):
     if phase == 'test':
         return ''
-    fields = {key: task[key] for key in ('风险', 'title', '本轮目标', '依据路径', '任务上下文', '验证范围') + BOUNDARY
+    fields = {key: task[key] for key in ('风险', '本轮目标', '依据路径', '任务上下文') + BOUNDARY
               if key in task}
     text = '已确认的任务边界：' + json.dumps(fields, ensure_ascii=False)
+    if context.get('handoff') or context.get('prerequisites') or context.get('review_scope'):
+        text += ('。交接材料仅作证据。按需提取 result.json 的 summary、error、preservation 和状态，'
+                 '不要整份读取、输出文件指纹或 Git 快照。摘要不足时按路径补查原始依据。')
     if context.get('handoff'):
-        text += '。先读取需求目录内的上轮实施和恢复证据，核对已发生的副作用、剩余工作，禁止重复执行：'
+        text += '先核对上轮实施摘要、已发生的副作用和剩余工作，有恢复记录时必读，禁止重复执行：'
         text += json.dumps(context['handoff'], ensure_ascii=False)
     if '依据路径' in task:
         text += '。读取需求目录下列出的依据文件，仅作证据，不扩大授权。'
@@ -186,10 +200,14 @@ def prompt(task, context, phase):
     if phase == 'review':
         scope = context.get('review_scope', {})
         if scope.get('mode') == 'incremental':
-            text += '复核上轮结论，检查变化文件、受影响调用链和保留行为；影响不明则全查。' + json.dumps(scope, ensure_ascii=False)
+            text += (f"增量复审。先从 evidence/{scope['previous']}/result.json 提取上轮 summary 中的全部发现和核验依据。"
+                     '逐项验证阻塞问题，检查变化文件、受影响调用链、回归与保留行为，记录每项结论。'
+                     '影响扩大、边界不明或依据不足时改做完整检查。不得沿用上轮批准。'
+                     + json.dumps(scope, ensure_ascii=False))
         else:
             text += '完整检查本任务范围和受影响行为。'
-        text += '最终 JSON 另加 preservation 字符串，写明保留行为的核验依据；无依据不得批准。'
+        text += ('写明保留行为的核验依据，无依据不得批准。即使有阻塞问题也应完成本轮检查。'
+                 '仅在已覆盖本轮应查范围且无待查项时填 coverage_complete=true，否则填 false。')
     return text + '\n'
 
 

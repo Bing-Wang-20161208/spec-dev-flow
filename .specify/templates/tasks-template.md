@@ -4,6 +4,8 @@
 
 **Task size**: Use one task per independently verifiable outcome. Keep actual dependencies explicit. Small work may combine implementation and total verification.
 
+**Verification**: Choose independent review per task risk. Strict tasks require it. Give each independently reusable check its own command and actual inputs. Reserve full regression across the requirement for final verification and explain any earlier broad checks in the plan.
+
 ## Phase 1: Implementation and Verification
 
 - [ ] T001 [Replace with one independently verifiable outcome]
